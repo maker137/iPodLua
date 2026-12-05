@@ -23,3 +23,13 @@ NanoApps documents building on macOS or Ubuntu. Copy this directory to
 The package is `build/packages/nanoshell.zip`; copy its `NanoShell.nanoapp`
 folder into the iPod's `Apps` folder, then eject. Alternatively, set
 `NANOAPPS_ROOT` to a NanoApps checkout when invoking this app's Makefile.
+
+The relocatable NanoApps loader supports 32-bit word relocations, so builds
+that include runtime libraries must use archives rebuilt with
+`-mword-relocations`. Set `WORD_RELOC_RUNTIME_DIR` to a directory containing
+`libc.a`, `libm.a`, `libnosys.a`, `libsupc++.a`, and `libgcc.a` to compile the
+app and link against those archives:
+
+```sh
+WORD_RELOC_RUNTIME_DIR=/path/to/runtime ./start package nanoshell
+```

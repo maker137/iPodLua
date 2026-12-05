@@ -30,7 +30,13 @@ LUA_SRCS := \
 	lua/nano_lua_port.c
 SRCS     := nanoshell.c $(LUA_SRCS)
 LV_SURFACE := 1
-EXTRA_CFLAGS += -Ilua -include lua/nano_lua_port.h
+EXTRA_CFLAGS += -Ilua -include lua/nano_lua_port.h \
+	-DLUA_USE_NANO_SNPRINTF
+
+WORD_RELOC_RUNTIME_DIR ?=
+ifneq ($(strip $(WORD_RELOC_RUNTIME_DIR)),)
+EXTRA_CFLAGS += -mword-relocations
+endif
 
 NANOAPPS_ROOT ?= ../..
 HB_APP_MK := $(NANOAPPS_ROOT)/sdk/hb_app.mk
@@ -41,4 +47,27 @@ endif
 
 include $(HB_APP_MK)
 
-LDLIBS := -lm -lc -lnosys $(LDLIBS) -lsupc++
+SDK_LDLIBS := $(LDLIBS)
+ifeq ($(strip $(WORD_RELOC_RUNTIME_DIR)),)
+LDLIBS := -lm -Wl,--start-group -lc -lnosys $(SDK_LDLIBS) \
+	-Wl,-u,__cxa_begin_cleanup -Wl,-u,__cxa_call_unexpected \
+	-Wl,-u,__cxa_type_match -lsupc++ -Wl,--end-group
+else
+WORD_RELOC_RUNTIME_LIBS := $(addprefix $(WORD_RELOC_RUNTIME_DIR)/, \
+	libc.a libm.a libnosys.a libsupc++.a libgcc.a)
+MISSING_WORD_RELOC_RUNTIME_LIBS := $(filter-out \
+	$(wildcard $(WORD_RELOC_RUNTIME_LIBS)), $(WORD_RELOC_RUNTIME_LIBS))
+ifneq ($(strip $(MISSING_WORD_RELOC_RUNTIME_LIBS)),)
+$(error Missing word-relocation runtime libraries: $(MISSING_WORD_RELOC_RUNTIME_LIBS))
+endif
+
+LDLIBS := -Wl,--start-group \
+	$(WORD_RELOC_RUNTIME_DIR)/libm.a \
+	$(WORD_RELOC_RUNTIME_DIR)/libc.a \
+	$(WORD_RELOC_RUNTIME_DIR)/libnosys.a \
+	-Wl,-u,__cxa_begin_cleanup -Wl,-u,__cxa_call_unexpected \
+	-Wl,-u,__cxa_type_match \
+	$(WORD_RELOC_RUNTIME_DIR)/libsupc++.a \
+	$(WORD_RELOC_RUNTIME_DIR)/libgcc.a \
+	-Wl,--end-group
+endif

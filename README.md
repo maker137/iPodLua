@@ -1,18 +1,16 @@
-# iPod nano 7 Linux
+# iPod nano 7 Lua runner
 
-This project investigates a Linux and BusyBox port for the 2012 iPod nano
-(7th generation). The initial milestone is a Linux boot that reaches a
-BusyBox shell.
+NanoShell is a native NanoApps Lua runner for the 7th-generation iPod nano.
+Its touch-friendly file picker browses `/Data/NanoShell` for Lua scripts and
+displays their output after execution.
 
-**Status:** boot not verified. No kernel, root filesystem, or device image is
-provided. Public Linux sources contain preliminary Nano 7 board support, but
-the evidence gathered so far does not establish a vendor-authorized way to
-load an unsigned Linux kernel. See [hardware and boot-path research](docs/hardware-and-boot-path.md).
+The app and its installable package are in [`apps/nanoshell`](apps/nanoshell).
+Build and package it from a NanoApps checkout with:
 
-This project will not bypass secure boot, develop or operationalize bootloader
-exploits, or weaken device security. Work toward the boot milestone is gated
-on finding a documented, authorized kernel-loading path.
+```sh
+./start build nanoshell
+./start package nanoshell
+```
 
-The separate [NanoShell app](apps/nanoshell) is a native NanoApps command
-console with a restricted set of filesystem applets. It runs inside NanoOS
-and is not a Linux or BusyBox port.
+Lua 5.4.8 scripts are confined to `/Data/NanoShell`. The runner does not expose
+a command prompt, operating-system functions, or file-loading APIs to Lua.

@@ -1,17 +1,36 @@
 #include "hb_sdk.h"
+#include "hb_heap.h"
 #include "lvgl/lvgl.h"
+#include "lua.h"
+#include "lauxlib.h"
+#include "lualib.h"
 
 #define SHELL_ROOT       "/Data/NanoShell"
 #define PATH_CAP         256
 #define PART_CAP         64
 #define MAX_PARTS        24
-#define LINE_CAP         128
+#define LINE_CAP         256
 #define TOKEN_CAP        128
 #define MAX_TOKENS       24
 #define OUTPUT_CAP       4096
-#define FILE_CAP         2048
+#define FILE_CAP         8192
 #define HISTORY_CAP      12
 #define DIR_ENTRY_CAP    64
+#define MAX_VARIABLES    12
+#define VARIABLE_NAME_CAP 16
+#define VARIABLE_VALUE_CAP 128
+#define MAX_SCRIPT_DEPTH 3
+#define MAX_SCRIPT_ARGS  8
+#define MAX_SCRIPT_IF_DEPTH 4
+#define EDITOR_MAX       (FILE_CAP - 1)
+#define NANO_LUA_MEMORY_CAP (256u * 1024u)
+
+typedef union {
+    uint64_t alignment;
+    uint32_t size;
+} lua_allocation_header_t;
+
+static uint32_t s_lua_memory_used;
 
 typedef enum {
     TOKEN_WORD,
@@ -26,8 +45,28 @@ typedef struct {
     char text[TOKEN_CAP];
 } token_t;
 
-static token_t s_tokens[MAX_TOKENS];
+typedef struct {
+    bool used;
+    char name[VARIABLE_NAME_CAP];
+    char value[VARIABLE_VALUE_CAP];
+} variable_t;
+
+typedef struct {
+    char source[FILE_CAP];
+    char name[PATH_CAP];
+    int argc;
+    char argv[MAX_SCRIPT_ARGS][TOKEN_CAP];
+    int if_depth;
+    bool active;
+    bool if_parent_active[MAX_SCRIPT_IF_DEPTH];
+    bool if_condition[MAX_SCRIPT_IF_DEPTH];
+    bool if_else_seen[MAX_SCRIPT_IF_DEPTH];
+} script_frame_t;
+
+static token_t s_parse_tokens[MAX_SCRIPT_DEPTH + 1][MAX_TOKENS];
 static token_t s_test_tokens[MAX_TOKENS];
+static variable_t s_variables[MAX_VARIABLES];
+static script_frame_t s_script_frames[MAX_SCRIPT_DEPTH];
 static char s_output[OUTPUT_CAP];
 static char s_file[FILE_CAP];
 static char s_clean[FILE_CAP];
@@ -36,14 +75,34 @@ static char s_history[HISTORY_CAP][LINE_CAP];
 static char s_parts[MAX_PARTS][PART_CAP];
 static char s_input_copy[LINE_CAP];
 static char s_prompt_text[PATH_CAP + 3];
-static int s_token_count;
 static int s_history_count;
 static int s_history_pos;
+static int s_script_depth;
+static int s_last_status;
 
 static lv_obj_t *s_output_box;
 static lv_obj_t *s_output_label;
 static lv_obj_t *s_prompt;
 static lv_obj_t *s_input;
+static lv_obj_t *s_main_screen;
+static lv_obj_t *s_editor_screen;
+static lv_obj_t *s_editor_textarea;
+static lv_obj_t *s_editor_command;
+static lv_obj_t *s_editor_status;
+static lv_obj_t *s_editor_keyboard;
+static lv_obj_t *s_editor_title;
+static char s_editor_path[PATH_CAP];
+static char s_editor_name[PART_CAP];
+static bool s_editor_dirty;
+static bool s_editor_insert_mode;
+static char s_picker_path[PATH_CAP] = SHELL_ROOT;
+static char s_lua_entries[DIR_ENTRY_CAP][PATH_CAP];
+static lv_obj_t *s_picker_screen;
+static lv_obj_t *s_picker_path_label;
+static lv_obj_t *s_picker_list;
+static lv_obj_t *s_result_screen;
+static lv_obj_t *s_result_title;
+static int s_lua_entry_count;
 
 static uint32_t text_length(const char *text)
 {
@@ -78,6 +137,19 @@ static bool text_starts_with(const char *text, const char *prefix)
         i++;
     }
     return true;
+}
+
+static bool text_contains(const char *text, const char *part)
+{
+    uint32_t length = text_length(text);
+    uint32_t part_length = text_length(part);
+    if (part_length > length) return false;
+    for (uint32_t i = 0; i + part_length <= length; i++) {
+        uint32_t j = 0;
+        while (j < part_length && text[i + j] == part[j]) j++;
+        if (j == part_length) return true;
+    }
+    return false;
 }
 
 static bool append_bytes(char *dest, uint32_t *used, uint32_t capacity,
@@ -121,6 +193,74 @@ static void output_line(const char *text)
 {
     output_text(text);
     output_append("\n", 1);
+}
+
+void lua_nano_write(const char *text, size_t length)
+{
+    if (text && length <= 0xffffffffu)
+        output_append(text, (uint32_t)length);
+}
+
+void lua_nano_newline(void)
+{
+    output_append("\n", 1);
+}
+
+void lua_nano_write_error(const char *format, const char *argument)
+{
+    if (!format) return;
+    for (uint32_t i = 0; format[i]; i++) {
+        if (format[i] == '%' && format[i + 1] == 's') {
+            if (argument) output_text(argument);
+            i++;
+        } else {
+            output_append(&format[i], 1);
+        }
+    }
+}
+
+static void *lua_heap_allocator(void *userdata, void *pointer,
+                               size_t old_size, size_t new_size)
+{
+    (void)userdata;
+    (void)old_size;
+    lua_allocation_header_t *old_header = pointer
+        ? ((lua_allocation_header_t *)pointer) - 1 : NULL;
+    uint32_t old_block_size = old_header ? old_header->size : 0;
+
+    if (new_size == 0) {
+        if (old_header) {
+            s_lua_memory_used -= old_block_size;
+            hb_os_free(old_header);
+        }
+        return NULL;
+    }
+
+    if (new_size > NANO_LUA_MEMORY_CAP ||
+        old_block_size > s_lua_memory_used ||
+        new_size > NANO_LUA_MEMORY_CAP -
+                   (s_lua_memory_used - old_block_size) ||
+        new_size > 0xffffffffu - sizeof(lua_allocation_header_t))
+        return NULL;
+
+    uint32_t block_size = (uint32_t)new_size;
+    lua_allocation_header_t *new_header =
+        hb_os_alloc((uint32_t)sizeof(*new_header) + block_size);
+    if (!new_header) return NULL;
+    new_header->size = block_size;
+
+    if (pointer) {
+        const char *source = (const char *)pointer;
+        char *destination = (char *)(new_header + 1);
+        uint32_t copy_size = old_block_size < block_size
+            ? old_block_size : block_size;
+        for (uint32_t i = 0; i < copy_size; i++)
+            destination[i] = source[i];
+        hb_os_free(old_header);
+    }
+
+    s_lua_memory_used = s_lua_memory_used - old_block_size + block_size;
+    return new_header + 1;
 }
 
 static void output_refresh(void)
@@ -250,6 +390,7 @@ static bool tokenize_into(const char *line, token_t *tokens, int *token_count)
 
     for (uint32_t i = 0; line[i]; i++) {
         char c = line[i];
+        if (!quote && !word_started && c == '#') break;
         if (escaped) {
             if (word_length + 1 >= sizeof word) return false;
             word[word_length++] = c;
@@ -309,15 +450,240 @@ static bool tokenize_into(const char *line, token_t *tokens, int *token_count)
     return true;
 }
 
-static bool tokenize(const char *line)
-{
-    s_token_count = 0;
-    return tokenize_into(line, s_tokens, &s_token_count);
-}
-
 static bool token_is_word(const token_t *token, const char *text)
 {
     return token->kind == TOKEN_WORD && text_equal(token->text, text);
+}
+
+static void number_to_text(uint32_t value, char *text, uint32_t capacity)
+{
+    char digits[12];
+    uint32_t count = 0;
+    uint32_t used = 0;
+    do {
+        digits[count++] = (char)('0' + value % 10);
+        value /= 10;
+    } while (value && count < sizeof digits);
+    while (count && used + 1 < capacity)
+        text[used++] = digits[--count];
+    if (capacity) text[used] = 0;
+}
+
+static bool variable_name_valid(const char *name)
+{
+    if (!name[0] || !((name[0] >= 'a' && name[0] <= 'z') ||
+                      (name[0] >= 'A' && name[0] <= 'Z') ||
+                      name[0] == '_')) return false;
+    for (uint32_t i = 1; name[i]; i++) {
+        if (!((name[i] >= 'a' && name[i] <= 'z') ||
+              (name[i] >= 'A' && name[i] <= 'Z') ||
+              (name[i] >= '0' && name[i] <= '9') ||
+              name[i] == '_')) return false;
+    }
+    return true;
+}
+
+static bool set_variable(const char *name, const char *value)
+{
+    if (!variable_name_valid(name) ||
+        text_length(name) >= VARIABLE_NAME_CAP ||
+        text_length(value) >= VARIABLE_VALUE_CAP) return false;
+    variable_t *available = NULL;
+    for (int i = 0; i < MAX_VARIABLES; i++) {
+        if (s_variables[i].used && text_equal(s_variables[i].name, name)) {
+            available = &s_variables[i];
+            break;
+        }
+        if (!s_variables[i].used && !available) available = &s_variables[i];
+    }
+    if (!available) return false;
+    available->used = true;
+    text_copy(available->name, name, sizeof available->name);
+    text_copy(available->value, value, sizeof available->value);
+    return true;
+}
+
+static void unset_variable(const char *name)
+{
+    for (int i = 0; i < MAX_VARIABLES; i++) {
+        if (s_variables[i].used && text_equal(s_variables[i].name, name)) {
+            s_variables[i].used = false;
+            s_variables[i].name[0] = 0;
+            s_variables[i].value[0] = 0;
+        }
+    }
+}
+
+static bool variable_value(const char *name, char *value, uint32_t capacity)
+{
+    if (!capacity) return false;
+    value[0] = 0;
+    if (text_equal(name, "?")) {
+        number_to_text((uint32_t)s_last_status, value, capacity);
+        return true;
+    }
+    if (text_equal(name, "#")) {
+        int argc = s_script_depth
+            ? s_script_frames[s_script_depth - 1].argc : 0;
+        number_to_text((uint32_t)argc, value, capacity);
+        return true;
+    }
+    if (text_equal(name, "0") && s_script_depth) {
+        text_copy(value, s_script_frames[s_script_depth - 1].name, capacity);
+        return true;
+    }
+    if (name[0] >= '1' && name[0] <= '9' && !name[1] && s_script_depth) {
+        script_frame_t *frame = &s_script_frames[s_script_depth - 1];
+        int index = name[0] - '1';
+        if (index < frame->argc)
+            text_copy(value, frame->argv[index], capacity);
+        return true;
+    }
+    if (text_equal(name, "@") || text_equal(name, "*")) {
+        if (s_script_depth) {
+            script_frame_t *frame = &s_script_frames[s_script_depth - 1];
+            uint32_t used = 0;
+            for (int i = 0; i < frame->argc; i++) {
+                if (i && !append_bytes(value, &used, capacity, " ", 1))
+                    return false;
+                if (!append_bytes(value, &used, capacity, frame->argv[i],
+                                  text_length(frame->argv[i]))) return false;
+            }
+        }
+        return true;
+    }
+    for (int i = 0; i < MAX_VARIABLES; i++) {
+        if (s_variables[i].used && text_equal(s_variables[i].name, name)) {
+            text_copy(value, s_variables[i].value, capacity);
+            return true;
+        }
+    }
+    return true;
+}
+
+static bool capture_command(const char *command, char *output,
+                            uint32_t capacity)
+{
+    token_t tokens[MAX_TOKENS];
+    int count = 0;
+    if (!tokenize_into(command, tokens, &count) || !count ||
+        tokens[0].kind != TOKEN_WORD) return false;
+    output[0] = 0;
+    if (token_is_word(&tokens[0], "pwd") && count == 1) {
+        text_copy(output, s_cwd, capacity);
+        return true;
+    }
+    if (token_is_word(&tokens[0], "uname")) {
+        if (count == 1 || (count == 2 &&
+            (token_is_word(&tokens[1], "-s") ||
+             token_is_word(&tokens[1], "-r")))) {
+            text_copy(output, "NanoOS", capacity);
+            return true;
+        }
+        if (count == 2 && token_is_word(&tokens[1], "-m")) {
+            text_copy(output, "iPod nano 7", capacity);
+            return true;
+        }
+        if (count == 2 && token_is_word(&tokens[1], "-a")) {
+            text_copy(output, "NanoOS iPod nano 7 NanoShell", capacity);
+            return true;
+        }
+    }
+    if (token_is_word(&tokens[0], "uptime") && count <= 2) {
+        uint32_t seconds = hb_time_uptime_ms() / 1000;
+        uint32_t used = 0;
+        char number[12];
+        if (count == 2 && !token_is_word(&tokens[1], "-p")) return false;
+        if (!append_bytes(output, &used, capacity, "up ", 3)) return false;
+        number_to_text(seconds, number, sizeof number);
+        return append_bytes(output, &used, capacity, number,
+                            text_length(number)) &&
+               append_bytes(output, &used, capacity, " seconds", 8);
+    }
+    return false;
+}
+
+static bool expand_line(const char *line, char *expanded, uint32_t capacity)
+{
+    uint32_t used = 0;
+    char quote = 0;
+    expanded[0] = 0;
+    for (uint32_t i = 0; line[i]; i++) {
+        char c = line[i];
+        if (c == '\\' && quote != '\'') {
+            if (!line[i + 1] ||
+                !append_bytes(expanded, &used, capacity, line + i, 2))
+                return false;
+            i++;
+            continue;
+        }
+        if ((c == '\'' || c == '"') && (!quote || quote == c)) {
+            quote = quote ? 0 : c;
+            if (!append_bytes(expanded, &used, capacity, &c, 1)) return false;
+            continue;
+        }
+        if (c != '$' || quote == '\'') {
+            if (!append_bytes(expanded, &used, capacity, &c, 1)) return false;
+            continue;
+        }
+
+        if (line[i + 1] == '(') {
+            char command[LINE_CAP];
+            char value[VARIABLE_VALUE_CAP];
+            uint32_t command_length = 0;
+            uint32_t end = i + 2;
+            while (line[end] && line[end] != ')') {
+                if (command_length + 1 >= sizeof command) return false;
+                command[command_length++] = line[end++];
+            }
+            if (line[end] != ')') return false;
+            command[command_length] = 0;
+            if (!capture_command(command, value, sizeof value)) return false;
+            uint32_t value_length = text_length(value);
+            while (value_length && value[value_length - 1] == '\n')
+                value[--value_length] = 0;
+            if (!append_bytes(expanded, &used, capacity, value,
+                              value_length)) return false;
+            i = end;
+            continue;
+        }
+
+        char name[VARIABLE_NAME_CAP];
+        uint32_t name_length = 0;
+        if (line[i + 1] == '{') {
+            i += 2;
+            while (line[i] && line[i] != '}' &&
+                   name_length + 1 < sizeof name)
+                name[name_length++] = line[i++];
+            if (line[i] != '}') return false;
+        } else if (line[i + 1] == '?' || line[i + 1] == '#' ||
+                   line[i + 1] == '@' || line[i + 1] == '*' ||
+                   (line[i + 1] >= '0' && line[i + 1] <= '9')) {
+            name[name_length++] = line[++i];
+        } else if ((line[i + 1] >= 'a' && line[i + 1] <= 'z') ||
+                   (line[i + 1] >= 'A' && line[i + 1] <= 'Z') ||
+                   line[i + 1] == '_') {
+            i++;
+            while ((line[i] >= 'a' && line[i] <= 'z') ||
+                   (line[i] >= 'A' && line[i] <= 'Z') ||
+                   (line[i] >= '0' && line[i] <= '9') ||
+                   line[i] == '_') {
+                if (name_length + 1 >= sizeof name) return false;
+                name[name_length++] = line[i++];
+            }
+            i--;
+        } else {
+            if (!append_bytes(expanded, &used, capacity, "$", 1)) return false;
+            continue;
+        }
+        name[name_length] = 0;
+
+        char value[VARIABLE_VALUE_CAP];
+        if (!variable_value(name, value, sizeof value)) return false;
+        if (!append_bytes(expanded, &used, capacity, value, text_length(value)))
+            return false;
+    }
+    return quote == 0;
 }
 
 static bool path_for_token(const char *arg, char *fs_path, char *display_path)
@@ -341,7 +707,7 @@ static bool load_file(const char *path, uint32_t *size)
     }
     uint32_t expected = hb_fs_size(path);
     if (expected >= FILE_CAP) {
-        output_line("file too large (2047 byte limit)");
+        output_line("file too large (8191 byte limit)");
         return false;
     }
     uint32_t got = hb_fs_read(path, s_file, expected);
@@ -708,14 +1074,244 @@ static void command_history(void)
 
 static void command_help(void)
 {
-    output_line("NanoShell: a NanoOS app, not Linux/BusyBox.");
+    output_line("NanoShell: a compact NanoOS command environment.");
     output_line("Files are confined to /Data/NanoShell (shown as /).");
-    output_line("help clear echo pwd cd ls cat head tail");
-    output_line("mkdir touch rm rmdir cp mv history uname uptime selftest exit");
-    output_line("Quotes and ; work. echo supports > and >>.");
-    output_line("No pipes, scripts, variables, globbing, or external programs.");
+    output_line("help clear echo printf pwd cd ls cat head tail");
+    output_line("mkdir touch rm rmdir cp mv history uname uptime");
+    output_line("export unset test sh/source lua microfetch vi selftest exit");
+    output_line("Quotes, variables, ;, $(command), > and >> work.");
+    output_line("Scripts support basic if/then/else/fi and test.");
     output_line("rm only removes one file; rmdir only removes empty dirs.");
     output_line("cp/mv refuse to overwrite existing files.");
+}
+
+static int set_assignment_word(const char *word)
+{
+    char name[VARIABLE_NAME_CAP];
+    uint32_t length = 0;
+    while (word[length] && word[length] != '=') {
+        if (length + 1 >= sizeof name) return word[length] == '=' ? -1 : 0;
+        name[length] = word[length];
+        length++;
+    }
+    if (word[length] != '=') return 0;
+    name[length] = 0;
+    if (!set_variable(name, word + length + 1)) return -1;
+    return 1;
+}
+
+static bool test_expression(int argc, const token_t *tokens, int start)
+{
+    int count = argc - start;
+    if (count == 1) return tokens[start].text[0] != 0;
+    if (count == 2) {
+        const char *op = tokens[start].text;
+        const char *value = tokens[start + 1].text;
+        if (text_equal(op, "-n")) return value[0] != 0;
+        if (text_equal(op, "-z")) return value[0] == 0;
+        char path[PATH_CAP];
+        char display[PATH_CAP];
+        if ((text_equal(op, "-e") || text_equal(op, "-f") ||
+             text_equal(op, "-d")) &&
+            resolve_path(value, path, display)) {
+            bool exists = hb_fs_exists(path);
+            if (text_equal(op, "-d")) return exists && hb_fs_is_dir(path);
+            if (text_equal(op, "-f")) return exists && !hb_fs_is_dir(path);
+            return exists;
+        }
+    }
+    if (count == 3) {
+        const char *left = tokens[start].text;
+        const char *op = tokens[start + 1].text;
+        const char *right = tokens[start + 2].text;
+        if (text_equal(op, "=") || text_equal(op, "=="))
+            return text_equal(left, right);
+        if (text_equal(op, "!=")) return !text_equal(left, right);
+    }
+    return false;
+}
+
+static void command_printf(int argc, const token_t *tokens)
+{
+    if (argc < 2) {
+        output_line("usage: printf format [value ...]");
+        return;
+    }
+    const char *format = tokens[1].text;
+    int argument = 2;
+    for (uint32_t i = 0; format[i]; i++) {
+        if (format[i] == '\\' && format[i + 1]) {
+            char escaped = format[++i];
+            if (escaped == 'n') output_append("\n", 1);
+            else if (escaped == 't') output_append("\t", 1);
+            else output_append(&escaped, 1);
+        } else if (format[i] == '%' && format[i + 1] == '%') {
+            output_append("%", 1);
+            i++;
+        } else if (format[i] == '%' && format[i + 1] == 's') {
+            if (argument < argc) output_text(tokens[argument++].text);
+            i++;
+        } else if (format[i] == '%' && format[i + 1] == 'd') {
+            if (argument < argc) output_text(tokens[argument++].text);
+            i++;
+        } else {
+            output_append(&format[i], 1);
+        }
+    }
+}
+
+static void command_microfetch(void)
+{
+    char uptime[12];
+    char free_heap_kb[12];
+    char largest_heap_kb[12];
+    number_to_text(hb_time_uptime_ms() / 1000, uptime, sizeof uptime);
+    number_to_text(hb_os_heap_free() / 1024, free_heap_kb,
+                   sizeof free_heap_kb);
+    number_to_text(hb_os_heap_largest() / 1024, largest_heap_kb,
+                   sizeof largest_heap_kb);
+    output_line("       .--.      NanoShell");
+    output_line("      |o_o |     NanoOS");
+    output_line("      |:_/ |     Device: iPod nano 7");
+    output_line("     //   \\ \\    Shell: NanoShell");
+    output_text("    (|     | )   Uptime: ");
+    output_text(uptime);
+    output_line(" seconds");
+    output_line("                  CPU: ARM Cortex-A5 (hardware profile)");
+    output_text("                  Free OS heap: ");
+    output_text(free_heap_kb);
+    output_text(" KB; largest block: ");
+    output_text(largest_heap_kb);
+    output_line(" KB");
+}
+
+static int lua_open_nano_libraries(lua_State *state)
+{
+    luaL_requiref(state, "_G", luaopen_base, 1);
+    lua_pop(state, 1);
+    luaL_requiref(state, LUA_TABLIBNAME, luaopen_table, 1);
+    lua_pop(state, 1);
+    luaL_requiref(state, LUA_STRLIBNAME, luaopen_string, 1);
+    lua_pop(state, 1);
+    luaL_requiref(state, LUA_MATHLIBNAME, luaopen_math, 1);
+    lua_pop(state, 1);
+    luaL_requiref(state, LUA_COLIBNAME, luaopen_coroutine, 1);
+    lua_pop(state, 1);
+    luaL_requiref(state, LUA_UTF8LIBNAME, luaopen_utf8, 1);
+    lua_pop(state, 1);
+    return 0;
+}
+
+static void lua_report_error(lua_State *state)
+{
+    const char *message = lua_tostring(state, -1);
+    output_text("lua: ");
+    output_line(message ? message : "unknown error");
+    lua_pop(state, 1);
+}
+
+static bool lua_initialize(lua_State *state)
+{
+    lua_pushcfunction(state, lua_open_nano_libraries);
+    if (lua_pcall(state, 0, 0, 0) != LUA_OK) {
+        lua_report_error(state);
+        return false;
+    }
+    return true;
+}
+
+static int lua_run_chunk(lua_State *state, const char *source, size_t length,
+                         const char *name, int results)
+{
+    int status = luaL_loadbufferx(state, source, length, name, NULL);
+    if (status == LUA_OK)
+        status = lua_pcall(state, 0, results, 0);
+    return status;
+}
+
+static bool test_lua_runtime(void)
+{
+    static const char source[] =
+        "local values = { 19, 23 }; "
+        "local function add(a, b) return a + b end; "
+        "return add(values[1], values[2]) == 42 and "
+        "_VERSION == 'Lua 5.4' and io == nil and os == nil and "
+        "package == nil and debug == nil and loadfile == nil and dofile == nil";
+    lua_State *state = lua_newstate(lua_heap_allocator, NULL);
+    if (!state) return false;
+
+    bool ok = lua_initialize(state);
+    if (ok) {
+        ok = lua_run_chunk(state, source, sizeof source - 1,
+                           "=selftest", 1) == LUA_OK &&
+             lua_toboolean(state, -1);
+    }
+    lua_close(state);
+    return ok && s_lua_memory_used == 0;
+}
+
+static void command_lua(int argc, const token_t *tokens)
+{
+    if (argc == 2 && text_equal(tokens[1].text, "-v")) {
+        output_line(LUA_VERSION);
+        s_last_status = 0;
+        return;
+    }
+    bool evaluate = argc == 3 && text_equal(tokens[1].text, "-e");
+    if (!evaluate && argc != 2) {
+        output_line("usage: lua file.lua | lua -e 'code'");
+        s_last_status = 2;
+        return;
+    }
+    if (argc >= 2 && text_equal(tokens[1].text, "-e") && !evaluate) {
+        output_line("usage: lua -e 'code'");
+        s_last_status = 2;
+        return;
+    }
+
+    const char *source;
+    const char *chunk_name;
+    size_t source_length;
+    uint32_t file_size = 0;
+    char path[PATH_CAP];
+    char display[PATH_CAP];
+    if (evaluate) {
+        source = tokens[2].text;
+        source_length = text_length(source);
+        chunk_name = "=(command line)";
+    } else {
+        if (!path_for_token(tokens[1].text, path, display) ||
+            !load_file(path, &file_size)) {
+            s_last_status = 1;
+            return;
+        }
+        source = s_file;
+        source_length = file_size;
+        chunk_name = display;
+    }
+
+    s_lua_memory_used = 0;
+    lua_State *state = lua_newstate(lua_heap_allocator, NULL);
+    if (!state) {
+        output_line("Lua allocation failed (256 KiB memory limit)");
+        s_last_status = 1;
+        return;
+    }
+    bool initialized = lua_initialize(state);
+    int status = initialized
+        ? lua_run_chunk(state, source, source_length, chunk_name, 0)
+        : LUA_ERRRUN;
+    if (status == LUA_OK) {
+        s_last_status = 0;
+    } else {
+        if (initialized) lua_report_error(state);
+        s_last_status = 1;
+    }
+    lua_close(state);
+    if (s_lua_memory_used != 0) {
+        output_line("Lua cleanup left allocated memory");
+        s_last_status = 1;
+    }
 }
 
 static bool test_path(const char *input, const char *expected)
@@ -780,6 +1376,38 @@ static bool test_copy_does_not_overwrite(void)
     return ok;
 }
 
+static void command_script(int argc, const token_t *tokens);
+
+static bool test_shell_script(void)
+{
+    static const char script[] =
+        "#!/bin/sh\n"
+        "NANOSHELL_SELFTEST_VALUE=ok\n"
+        "if [ \"$NANOSHELL_SELFTEST_VALUE\" = \"ok\" ]; then\n"
+        "printf 'script:%s\\n' \"$NANOSHELL_SELFTEST_VALUE\"\n"
+        "else\n"
+        "false\n"
+        "fi\n";
+    char path[PATH_CAP];
+    char display[PATH_CAP];
+    bool ok = resolve_path("/.nanoshell-selftest.sh", path, display) &&
+              !hb_fs_exists(path);
+    if (!ok) return false;
+
+    ok = hb_fs_write(path, script, sizeof script - 1);
+    if (ok) {
+        token_t command[2] = {
+            { TOKEN_WORD, "sh" },
+            { TOKEN_WORD, "/.nanoshell-selftest.sh" }
+        };
+        command_script(2, command);
+        ok = s_last_status == 0 && text_contains(s_output, "script:ok\n");
+    }
+    unset_variable("NANOSHELL_SELFTEST_VALUE");
+    if (hb_fs_exists(path) && !hb_fs_remove(path)) ok = false;
+    return ok;
+}
+
 static void command_selftest(void)
 {
     int passed = 0;
@@ -800,6 +1428,21 @@ static void command_selftest(void)
          s_test_tokens[2].kind == TOKEN_APPEND &&
          token_is_word(&s_test_tokens[3], "file");
     if (ok) passed++; else failed++;
+
+    char expanded[LINE_CAP];
+    ok = set_variable("SELFTEST", "ok") &&
+         expand_line("printf '%s\\n' \"$SELFTEST\" $(uname -s)",
+                     expanded, sizeof expanded) &&
+         tokenize_into(expanded, s_test_tokens, &test_count) &&
+         test_count == 4 &&
+         token_is_word(&s_test_tokens[1], "%s\\n") &&
+         token_is_word(&s_test_tokens[2], "ok") &&
+         token_is_word(&s_test_tokens[3], "NanoOS");
+    unset_variable("SELFTEST");
+    if (ok) passed++; else failed++;
+
+    if (test_shell_script()) passed++; else failed++;
+    if (test_lua_runtime()) passed++; else failed++;
 
     ok = test_path("../../outside", "/Data/NanoShell/outside") &&
          test_path("/Data/NanoShell/docs/../file", "/Data/NanoShell/file");
@@ -833,21 +1476,180 @@ static void command_selftest(void)
     output_line(" failed");
 }
 
+static bool parse_line(const char *line);
+static void command_vi(int argc, const token_t *tokens);
+
+static bool path_is_sh_script(const char *path)
+{
+    uint32_t length = text_length(path);
+    return length >= 3 && path[length - 3] == '.' &&
+           path[length - 2] == 's' && path[length - 1] == 'h';
+}
+
+static bool script_if_condition(const char *line, char *condition,
+                                uint32_t capacity)
+{
+    const char *expression = line + 3;
+    uint32_t length = text_length(expression);
+    if (length >= 6 && text_equal(expression + length - 6, "; then")) {
+        length -= 6;
+    } else if (length >= 5 &&
+               text_equal(expression + length - 5, " then")) {
+        length -= 5;
+    }
+    if (!length || length >= capacity) return false;
+    for (uint32_t i = 0; i + 6 <= length; i++) {
+        if (expression[i] == ';' && expression[i + 1] == ' ' &&
+            expression[i + 2] == 't' && expression[i + 3] == 'h' &&
+            expression[i + 4] == 'e' && expression[i + 5] == 'n')
+            return false;
+    }
+    for (uint32_t i = 0; i < length; i++) condition[i] = expression[i];
+    while (length && is_space(condition[length - 1])) length--;
+    condition[length] = 0;
+    return length != 0;
+}
+
+static void command_script(int argc, const token_t *tokens)
+{
+    char path[PATH_CAP];
+    char display[PATH_CAP];
+    uint32_t size = 0;
+    if (argc < 2) {
+        output_line("usage: sh script.sh [argument ...]");
+        return;
+    }
+    if (argc - 2 > MAX_SCRIPT_ARGS) {
+        output_line("too many script arguments");
+        return;
+    }
+    if (!path_for_token(tokens[1].text, path, display)) return;
+    if (!path_is_sh_script(display)) {
+        output_line("script filename must end in .sh");
+        return;
+    }
+    if (s_script_depth >= MAX_SCRIPT_DEPTH) {
+        output_line("script nesting limit reached");
+        return;
+    }
+    if (!load_file(path, &size)) return;
+
+    script_frame_t *frame = &s_script_frames[s_script_depth];
+    text_copy(frame->source, s_file, sizeof frame->source);
+    text_copy(frame->name, display, sizeof frame->name);
+    frame->argc = argc - 2;
+    frame->if_depth = 0;
+    frame->active = true;
+    for (int i = 0; i < frame->argc; i++)
+        text_copy(frame->argv[i], tokens[i + 2].text,
+                  sizeof frame->argv[i]);
+
+    s_script_depth++;
+    uint32_t cursor = 0;
+    bool ok = true;
+    while (cursor < size) {
+        char line[LINE_CAP];
+        uint32_t line_length = 0;
+        while (cursor < size && frame->source[cursor] != '\n') {
+            if (line_length + 1 >= sizeof line) {
+                ok = false;
+                break;
+            }
+            if (frame->source[cursor] != '\r')
+                line[line_length++] = frame->source[cursor];
+            cursor++;
+        }
+        if (cursor < size && frame->source[cursor] == '\n') cursor++;
+        line[line_length] = 0;
+        if (!ok) break;
+
+        uint32_t first = 0;
+        while (is_space(line[first])) first++;
+        if (first) text_copy(line, line + first, sizeof line);
+        uint32_t trimmed = text_length(line);
+        while (trimmed && is_space(line[trimmed - 1]))
+            line[--trimmed] = 0;
+        if (!line[0] || line[0] == '#') continue;
+
+        if (text_starts_with(line, "if ")) {
+            if (frame->if_depth >= MAX_SCRIPT_IF_DEPTH) {
+                ok = false;
+                break;
+            }
+            int index = frame->if_depth++;
+            frame->if_parent_active[index] = frame->active;
+            frame->if_else_seen[index] = false;
+            bool condition = false;
+            if (frame->active) {
+                char expression[LINE_CAP];
+                if (!script_if_condition(line, expression, sizeof expression) ||
+                    !parse_line(expression)) {
+                    ok = false;
+                    break;
+                }
+                condition = s_last_status == 0;
+            }
+            frame->if_condition[index] = condition;
+            frame->active = frame->if_parent_active[index] && condition;
+            continue;
+        }
+        if (text_equal(line, "then")) continue;
+        if (text_equal(line, "else")) {
+            if (!frame->if_depth ||
+                frame->if_else_seen[frame->if_depth - 1]) {
+                ok = false;
+                break;
+            }
+            int index = frame->if_depth - 1;
+            frame->if_else_seen[index] = true;
+            frame->active = frame->if_parent_active[index] &&
+                            !frame->if_condition[index];
+            continue;
+        }
+        if (text_equal(line, "fi")) {
+            if (!frame->if_depth) {
+                ok = false;
+                break;
+            }
+            frame->active = frame->if_parent_active[--frame->if_depth];
+            continue;
+        }
+        if (!frame->active) continue;
+        if (!parse_line(line)) {
+            ok = false;
+            break;
+        }
+    }
+    if (frame->if_depth) ok = false;
+    s_script_depth--;
+    if (!ok) {
+        s_last_status = 2;
+        output_line("script stopped: line too long or invalid syntax");
+    }
+}
+
 static bool parse_line(const char *line)
 {
-    if (!tokenize(line)) {
+    char expanded[LINE_CAP];
+    token_t *parsed_tokens = s_parse_tokens[s_script_depth];
+    int parsed_count = 0;
+    if (!expand_line(line, expanded, sizeof expanded) ||
+        !tokenize_into(expanded, parsed_tokens, &parsed_count)) {
         output_line("syntax error or command too long");
+        s_last_status = 2;
         return false;
     }
     int start = 0;
-    for (int i = 0; i <= s_token_count; i++) {
-        if (i == s_token_count || s_tokens[i].kind == TOKEN_SEMICOLON) {
+    for (int i = 0; i <= parsed_count; i++) {
+        if (i == parsed_count ||
+            parsed_tokens[i].kind == TOKEN_SEMICOLON) {
             if (i > start) {
                 int count = i - start;
-                token_t *tokens = &s_tokens[start];
+                token_t *tokens = &parsed_tokens[start];
                 int redirect_at = -1;
                 token_kind_t redirect_kind = TOKEN_WORD;
                 bool unsupported = false;
+                s_last_status = 0;
                 for (int k = 0; k < count; k++) {
                     if (tokens[k].kind == TOKEN_UNSUPPORTED) unsupported = true;
                     if (tokens[k].kind == TOKEN_REDIRECT ||
@@ -859,22 +1661,74 @@ static bool parse_line(const char *line)
                 }
                 if (unsupported) {
                     output_line("unsupported shell syntax");
+                    s_last_status = 2;
                 } else if (redirect_at >= 0) {
                     if (!token_is_word(&tokens[0], "echo") ||
                         redirect_at + 2 != count ||
                         tokens[redirect_at + 1].kind != TOKEN_WORD) {
                         output_line("only echo supports > or >>");
+                        s_last_status = 2;
                     } else {
                         command_echo(redirect_at, tokens, redirect_kind,
                                     tokens[redirect_at + 1].text);
                     }
                 } else if (tokens[0].kind != TOKEN_WORD) {
                     output_line("syntax error");
+                    s_last_status = 2;
                 } else {
                     int argc = count;
                     const char *cmd = tokens[0].text;
-                    if (text_equal(cmd, "help")) command_help();
-                    else if (text_equal(cmd, "clear")) s_output[0] = 0;
+                    int assignment = argc == 1
+                        ? set_assignment_word(tokens[0].text) : 0;
+                    if (assignment < 0) {
+                        output_line("invalid or full variable assignment");
+                        s_last_status = 1;
+                    } else if (assignment > 0) {
+                        s_last_status = 0;
+                    } else if (text_equal(cmd, "help")) {
+                        command_help();
+                    } else if (text_equal(cmd, "true")) {
+                        s_last_status = 0;
+                    } else if (text_equal(cmd, "false")) {
+                        s_last_status = 1;
+                    } else if (text_equal(cmd, "export")) {
+                        if (argc != 2 || set_assignment_word(tokens[1].text) != 1) {
+                            output_line("usage: export NAME=value");
+                            s_last_status = 1;
+                        }
+                    } else if (text_equal(cmd, "unset")) {
+                        if (argc < 2) {
+                            output_line("usage: unset NAME ...");
+                            s_last_status = 1;
+                        } else {
+                            for (int k = 1; k < argc; k++)
+                                unset_variable(tokens[k].text);
+                        }
+                    } else if (text_equal(cmd, "printf")) {
+                        command_printf(argc, tokens);
+                    } else if (text_equal(cmd, "microfetch")) {
+                        if (argc != 1) output_line("usage: microfetch");
+                        else command_microfetch();
+                    } else if (text_equal(cmd, "lua")) {
+                        command_lua(argc, tokens);
+                    } else if (text_equal(cmd, "vi")) {
+                        if (argc != 2) output_line("usage: vi file");
+                        else command_vi(argc, tokens);
+                    } else if (text_equal(cmd, "sh") ||
+                               text_equal(cmd, "source") ||
+                               text_equal(cmd, ".")) {
+                        command_script(argc, tokens);
+                    } else if (text_equal(cmd, "test")) {
+                        s_last_status = test_expression(argc, tokens, 1) ? 0 : 1;
+                    } else if (text_equal(cmd, "[")) {
+                        if (argc < 2 || !token_is_word(&tokens[argc - 1], "]")) {
+                            output_line("missing ]");
+                            s_last_status = 2;
+                        } else {
+                            s_last_status = test_expression(argc - 1, tokens, 1)
+                                ? 0 : 1;
+                        }
+                    } else if (text_equal(cmd, "clear")) s_output[0] = 0;
                     else if (text_equal(cmd, "echo"))
                         command_echo(argc, tokens, TOKEN_WORD, NULL);
                     else if (text_equal(cmd, "pwd")) {
@@ -906,10 +1760,24 @@ static bool parse_line(const char *line)
                         if (argc != 1) output_line("usage: history");
                         else command_history();
                     } else if (text_equal(cmd, "uname")) {
-                        if (argc != 1) output_line("usage: uname");
-                        else output_line("NanoOS (not Linux)");
+                        if (argc == 1 || (argc == 2 &&
+                            (token_is_word(&tokens[1], "-s") ||
+                             token_is_word(&tokens[1], "-r"))))
+                            output_line("NanoOS");
+                        else if (argc == 2 && token_is_word(&tokens[1], "-m"))
+                            output_line("iPod nano 7");
+                        else if (argc == 2 && token_is_word(&tokens[1], "-a"))
+                            output_line("NanoOS iPod nano 7 NanoShell");
+                        else {
+                            output_line("usage: uname [-s|-r|-m|-a]");
+                            s_last_status = 1;
+                        }
                     } else if (text_equal(cmd, "uptime")) {
-                        if (argc != 1) output_line("usage: uptime");
+                        if (argc > 2 || (argc == 2 &&
+                            !token_is_word(&tokens[1], "-p"))) {
+                            output_line("usage: uptime [-p]");
+                            s_last_status = 1;
+                        }
                         else {
                             output_text("up ");
                             output_number(hb_time_uptime_ms() / 1000);
@@ -923,6 +1791,7 @@ static bool parse_line(const char *line)
                     } else {
                         output_text("command not found: ");
                         output_line(cmd);
+                        s_last_status = 127;
                     }
                 }
             }
@@ -1005,21 +1874,495 @@ static lv_obj_t *make_button(lv_obj_t *parent, const char *label,
     return button;
 }
 
-HB_APP_ENTRY(payload_entry)
+static void editor_status(const char *text)
 {
-    lv_obj_t *screen = lv_screen_active();
-    lv_obj_set_style_bg_color(screen, lv_color_hex(0x071009), 0);
-    lv_obj_set_style_bg_opa(screen, LV_OPA_COVER, 0);
+    lv_label_set_text(s_editor_status, text);
+}
 
-    lv_obj_t *title = lv_label_create(screen);
-    lv_label_set_text(title, "NanoShell - NanoOS app");
+static void editor_set_insert_mode(bool insert)
+{
+    s_editor_insert_mode = insert;
+    lv_keyboard_set_textarea(s_editor_keyboard,
+        insert ? s_editor_textarea : s_editor_command);
+    lv_textarea_set_text(s_editor_command, "");
+    editor_status(insert ? "-- INSERT --" :
+                  "NORMAL: h j k l  i  :w :q");
+}
+
+static void editor_save(void)
+{
+    const char *text = lv_textarea_get_text(s_editor_textarea);
+    uint32_t length = text_length(text);
+    if (length > EDITOR_MAX) {
+        editor_status("File exceeds editor size limit");
+        return;
+    }
+    if (!hb_fs_write(s_editor_path, text, length)) {
+        editor_status("Write failed");
+        return;
+    }
+    s_editor_dirty = false;
+    editor_status("Written");
+}
+
+static void editor_close(bool force)
+{
+    if (s_editor_dirty && !force) {
+        editor_status("Unsaved: use :wq or :q!");
+        return;
+    }
+    lv_screen_load(s_main_screen);
+    output_text("vi ");
+    output_text(s_editor_name);
+    output_line(" closed");
+    output_refresh();
+}
+
+static void editor_delete_range(uint32_t start, uint32_t end)
+{
+    const char *text = lv_textarea_get_text(s_editor_textarea);
+    uint32_t length = text_length(text);
+    if (start > length) start = length;
+    if (end > length) end = length;
+    if (end < start) end = start;
+    uint32_t used = 0;
+    for (uint32_t i = 0; i < start; i++) s_clean[used++] = text[i];
+    for (uint32_t i = end; i < length; i++) s_clean[used++] = text[i];
+    s_clean[used] = 0;
+    lv_textarea_set_text(s_editor_textarea, s_clean);
+    lv_textarea_set_cursor_pos(s_editor_textarea, start);
+    s_editor_dirty = true;
+}
+
+static void editor_move_vertical(bool down)
+{
+    const char *text = lv_textarea_get_text(s_editor_textarea);
+    uint32_t length = text_length(text);
+    uint32_t cursor = lv_textarea_get_cursor_pos(s_editor_textarea);
+    if (cursor > length) cursor = length;
+    uint32_t start = cursor;
+    while (start && text[start - 1] != '\n') start--;
+    uint32_t column = cursor - start;
+    uint32_t target;
+    if (down) {
+        uint32_t end = cursor;
+        while (end < length && text[end] != '\n') end++;
+        if (end == length) return;
+        target = end + 1;
+        uint32_t next_end = target;
+        while (next_end < length && text[next_end] != '\n') next_end++;
+        target += column;
+        if (target > next_end) target = next_end;
+    } else {
+        if (!start) return;
+        uint32_t previous_end = start - 1;
+        uint32_t previous_start = previous_end;
+        while (previous_start && text[previous_start - 1] != '\n')
+            previous_start--;
+        target = previous_start + column;
+        if (target > previous_end) target = previous_end;
+    }
+    lv_textarea_set_cursor_pos(s_editor_textarea, target);
+}
+
+static void editor_normal_command(const char *command)
+{
+    const char *text = lv_textarea_get_text(s_editor_textarea);
+    uint32_t length = text_length(text);
+    uint32_t cursor = lv_textarea_get_cursor_pos(s_editor_textarea);
+    if (cursor > length) cursor = length;
+
+    if (text_equal(command, "i")) {
+        editor_set_insert_mode(true);
+    } else if (text_equal(command, ":w")) {
+        editor_save();
+    } else if (text_equal(command, ":q")) {
+        editor_close(false);
+    } else if (text_equal(command, ":q!")) {
+        editor_close(true);
+    } else if (text_equal(command, ":wq")) {
+        editor_save();
+        if (!s_editor_dirty) editor_close(true);
+    } else if (text_equal(command, "h")) {
+        if (cursor) lv_textarea_set_cursor_pos(s_editor_textarea, cursor - 1);
+    } else if (text_equal(command, "l")) {
+        if (cursor < length) lv_textarea_set_cursor_pos(s_editor_textarea, cursor + 1);
+    } else if (text_equal(command, "j")) {
+        editor_move_vertical(true);
+    } else if (text_equal(command, "k")) {
+        editor_move_vertical(false);
+    } else if (text_equal(command, "0")) {
+        while (cursor && text[cursor - 1] != '\n') cursor--;
+        lv_textarea_set_cursor_pos(s_editor_textarea, cursor);
+    } else if (text_equal(command, "$")) {
+        while (cursor < length && text[cursor] != '\n') cursor++;
+        lv_textarea_set_cursor_pos(s_editor_textarea, cursor);
+    } else if (text_equal(command, "gg")) {
+        lv_textarea_set_cursor_pos(s_editor_textarea, 0);
+    } else if (text_equal(command, "G")) {
+        lv_textarea_set_cursor_pos(s_editor_textarea, length);
+    } else if (text_equal(command, "x")) {
+        if (cursor < length) editor_delete_range(cursor, cursor + 1);
+    } else if (text_equal(command, "dd")) {
+        uint32_t start = cursor;
+        while (start && text[start - 1] != '\n') start--;
+        uint32_t end = cursor;
+        while (end < length && text[end] != '\n') end++;
+        if (end < length) end++;
+        else if (start) start--;
+        editor_delete_range(start, end);
+    } else if (*command) {
+        editor_status("Unknown command");
+    }
+}
+
+static void editor_keyboard_ready(lv_event_t *event)
+{
+    (void)event;
+    if (s_editor_insert_mode) return;
+    char command[LINE_CAP];
+    text_copy(command, lv_textarea_get_text(s_editor_command), sizeof command);
+    lv_textarea_set_text(s_editor_command, "");
+    editor_normal_command(command);
+}
+
+static void editor_text_changed(lv_event_t *event)
+{
+    (void)event;
+    if (s_editor_insert_mode) {
+        s_editor_dirty = true;
+        editor_status("-- INSERT --");
+    }
+}
+
+static void editor_insert_button(lv_event_t *event)
+{
+    (void)event;
+    editor_set_insert_mode(true);
+}
+
+static void editor_escape_button(lv_event_t *event)
+{
+    (void)event;
+    editor_set_insert_mode(false);
+}
+
+static void editor_save_button(lv_event_t *event)
+{
+    (void)event;
+    editor_save();
+}
+
+static void editor_quit_button(lv_event_t *event)
+{
+    (void)event;
+    editor_close(false);
+}
+
+static lv_obj_t *make_editor_button(lv_obj_t *parent, const char *label,
+                                    lv_coord_t x, lv_event_cb_t callback)
+{
+    lv_obj_t *button = lv_button_create(parent);
+    lv_obj_set_size(button, 24, 23);
+    lv_obj_align(button, LV_ALIGN_TOP_LEFT, x, 3);
+    lv_obj_set_style_bg_color(button, lv_color_hex(0x23472e), 0);
+    lv_obj_set_style_border_width(button, 0, 0);
+    lv_obj_add_event_cb(button, callback, LV_EVENT_CLICKED, NULL);
+    lv_obj_t *text = lv_label_create(button);
+    lv_label_set_text(text, label);
+    lv_obj_center(text);
+    return button;
+}
+
+static void command_vi(int argc, const token_t *tokens)
+{
+    char display[PATH_CAP];
+    uint32_t size = 0;
+    if (argc != 2 || !path_for_token(tokens[1].text, s_editor_path, display))
+        return;
+    if (text_equal(display, "/")) {
+        output_line("cannot edit the sandbox root");
+        return;
+    }
+    if (hb_fs_is_dir(s_editor_path)) {
+        output_line("cannot edit a directory");
+        return;
+    }
+    if (hb_fs_exists(s_editor_path)) {
+        if (!load_file(s_editor_path, &size)) return;
+    } else {
+        s_file[0] = 0;
+    }
+    text_copy(s_editor_name, display, sizeof s_editor_name);
+
+    if (!s_editor_screen) {
+        s_editor_screen = lv_obj_create(NULL);
+        lv_obj_set_style_bg_color(s_editor_screen, lv_color_hex(0x071009), 0);
+        lv_obj_set_style_bg_opa(s_editor_screen, LV_OPA_COVER, 0);
+
+        s_editor_title = lv_label_create(s_editor_screen);
+        lv_label_set_long_mode(s_editor_title, LV_LABEL_LONG_DOT);
+        lv_obj_set_width(s_editor_title, 126);
+        lv_obj_set_style_text_color(s_editor_title, lv_color_hex(0xb7e8bd), 0);
+        lv_obj_align(s_editor_title, LV_ALIGN_TOP_LEFT, 6, 5);
+        make_editor_button(s_editor_screen, "i", 138, editor_insert_button);
+        make_editor_button(s_editor_screen, "Esc", 164, editor_escape_button);
+        make_editor_button(s_editor_screen, "w", 190, editor_save_button);
+        make_editor_button(s_editor_screen, "q", 216, editor_quit_button);
+
+        s_editor_textarea = lv_textarea_create(s_editor_screen);
+        lv_obj_set_size(s_editor_textarea, 228, 188);
+        lv_obj_align(s_editor_textarea, LV_ALIGN_TOP_MID, 0, 29);
+        lv_textarea_set_max_length(s_editor_textarea, EDITOR_MAX);
+        lv_obj_set_style_bg_color(s_editor_textarea, lv_color_hex(0x020603), 0);
+        lv_obj_set_style_text_color(s_editor_textarea, lv_color_hex(0xe4f6e5), 0);
+        lv_obj_set_style_border_color(s_editor_textarea, lv_color_hex(0x23472e), 0);
+        lv_obj_add_event_cb(s_editor_textarea, editor_text_changed,
+                            LV_EVENT_VALUE_CHANGED, NULL);
+
+        s_editor_command = lv_textarea_create(s_editor_screen);
+        lv_obj_set_size(s_editor_command, 228, 32);
+        lv_obj_align(s_editor_command, LV_ALIGN_TOP_MID, 0, 220);
+        lv_textarea_set_one_line(s_editor_command, true);
+        lv_textarea_set_max_length(s_editor_command, LINE_CAP - 1);
+        lv_textarea_set_placeholder_text(s_editor_command, "normal command");
+        lv_obj_set_style_bg_color(s_editor_command, lv_color_hex(0x101c12), 0);
+        lv_obj_set_style_text_color(s_editor_command, lv_color_hex(0xf0fff1), 0);
+
+        s_editor_status = lv_label_create(s_editor_screen);
+        lv_obj_set_width(s_editor_status, 228);
+        lv_label_set_long_mode(s_editor_status, LV_LABEL_LONG_DOT);
+        lv_obj_set_style_text_color(s_editor_status, lv_color_hex(0xb7e8bd), 0);
+        lv_obj_align(s_editor_status, LV_ALIGN_TOP_LEFT, 6, 253);
+
+        s_editor_keyboard = lv_keyboard_create(s_editor_screen);
+        lv_obj_set_size(s_editor_keyboard, 240, 164);
+        lv_obj_align(s_editor_keyboard, LV_ALIGN_BOTTOM_MID, 0, 0);
+        lv_keyboard_set_mode(s_editor_keyboard, LV_KEYBOARD_MODE_TEXT_LOWER);
+        lv_obj_add_event_cb(s_editor_keyboard, editor_keyboard_ready,
+                            LV_EVENT_READY, NULL);
+    }
+    lv_label_set_text(s_editor_title, s_editor_name);
+    lv_textarea_set_text(s_editor_textarea, s_file);
+    s_editor_dirty = false;
+    editor_set_insert_mode(false);
+    lv_screen_load(s_editor_screen);
+}
+
+static bool is_lua_file(const char *name)
+{
+    uint32_t length = text_length(name);
+    if (length < 4) return false;
+    const char *extension = name + length - 4;
+    return extension[0] == '.' &&
+           (extension[1] == 'l' || extension[1] == 'L') &&
+           (extension[2] == 'u' || extension[2] == 'U') &&
+           (extension[3] == 'a' || extension[3] == 'A');
+}
+
+static void picker_refresh(void);
+
+static void run_lua_file(const char *path)
+{
+    s_output[0] = 0;
+    lv_label_set_text(s_result_title, path);
+    lv_screen_load(s_result_screen);
+
+    if (!hb_fs_exists(path) || hb_fs_is_dir(path)) {
+        output_line("Unable to open Lua file");
+        output_refresh();
+        return;
+    }
+
+    uint32_t file_size = hb_fs_size(path);
+    if (file_size >= FILE_CAP) {
+        output_line("Lua file exceeds the 8191 byte limit");
+        output_refresh();
+        return;
+    }
+    uint32_t bytes_read = hb_fs_read(path, s_file, file_size);
+    if (bytes_read != file_size) {
+        output_line("Unable to read Lua file");
+        output_refresh();
+        return;
+    }
+    s_file[bytes_read] = 0;
+
+    s_lua_memory_used = 0;
+    lua_State *state = lua_newstate(lua_heap_allocator, NULL);
+    if (!state) {
+        output_line("Lua allocation failed (256 KiB memory limit)");
+        output_refresh();
+        return;
+    }
+
+    bool initialized = lua_initialize(state);
+    int status = initialized
+        ? lua_run_chunk(state, s_file, bytes_read, path, 0)
+        : LUA_ERRRUN;
+    if (status != LUA_OK && initialized)
+        lua_report_error(state);
+    lua_close(state);
+    if (s_lua_memory_used != 0)
+        output_line("Lua cleanup left allocated memory");
+    if (!s_output[0])
+        output_line(status == LUA_OK ? "Script completed with no output"
+                                     : "Script failed");
+    output_refresh();
+}
+
+static void picker_entry_clicked(lv_event_t *event)
+{
+    const char *path = (const char *)lv_event_get_user_data(event);
+    if (!path) return;
+    if (hb_fs_is_dir(path)) {
+        text_copy(s_picker_path, path, sizeof s_picker_path);
+        picker_refresh();
+    } else {
+        run_lua_file(path);
+    }
+}
+
+static void picker_parent_clicked(lv_event_t *event)
+{
+    (void)event;
+    uint32_t root_length = text_length(SHELL_ROOT);
+    uint32_t length = text_length(s_picker_path);
+    if (length <= root_length) return;
+    while (length > root_length && s_picker_path[length - 1] != '/') length--;
+    if (length <= root_length) {
+        text_copy(s_picker_path, SHELL_ROOT, sizeof s_picker_path);
+    } else {
+        s_picker_path[length - 1] = 0;
+    }
+    picker_refresh();
+}
+
+static void picker_refresh(void)
+{
+    lv_label_set_text(s_picker_path_label, s_picker_path);
+    lv_obj_clean(s_picker_list);
+    s_lua_entry_count = 0;
+
+    hb_dir_t dir;
+    char name[PART_CAP];
+    bool is_dir = false;
+    if (!hb_fs_is_dir(s_picker_path) ||
+        !hb_fs_dir_open(&dir, s_picker_path, false)) {
+        lv_obj_t *label = lv_label_create(s_picker_list);
+        lv_label_set_text(label, "Cannot open folder");
+        return;
+    }
+
+    while (s_lua_entry_count < DIR_ENTRY_CAP &&
+           hb_fs_dir_next(&dir, name, sizeof name, &is_dir)) {
+        if (name[0] == '.' &&
+            (text_equal(name, ".") || text_equal(name, ".."))) continue;
+        if (!is_dir && !is_lua_file(name)) continue;
+
+        uint32_t directory_length = text_length(s_picker_path);
+        uint32_t name_length = text_length(name);
+        if (directory_length + name_length + 2 > PATH_CAP) continue;
+
+        char *entry_path = s_lua_entries[s_lua_entry_count];
+        text_copy(entry_path, s_picker_path, PATH_CAP);
+        if (directory_length > 1)
+            entry_path[directory_length++] = '/';
+        for (uint32_t i = 0; i < name_length; i++)
+            entry_path[directory_length + i] = name[i];
+        entry_path[directory_length + name_length] = 0;
+
+        lv_obj_t *button = lv_button_create(s_picker_list);
+        lv_obj_set_size(button, 214, 30);
+        lv_obj_align(button, LV_ALIGN_TOP_LEFT, 2,
+                     s_lua_entry_count * 33);
+        lv_obj_add_event_cb(button, picker_entry_clicked, LV_EVENT_CLICKED,
+                            entry_path);
+        lv_obj_t *label = lv_label_create(button);
+        char display_name[PART_CAP + 2];
+        text_copy(display_name, name, sizeof display_name);
+        if (is_dir) {
+            uint32_t display_length = text_length(display_name);
+            display_name[display_length] = '/';
+            display_name[display_length + 1] = 0;
+        }
+        lv_label_set_long_mode(label, LV_LABEL_LONG_DOT);
+        lv_obj_set_width(label, 204);
+        lv_label_set_text(label, display_name);
+        lv_obj_center(label);
+        s_lua_entry_count++;
+    }
+    hb_fs_dir_close(&dir);
+
+    if (!s_lua_entry_count) {
+        lv_obj_t *label = lv_label_create(s_picker_list);
+        lv_label_set_text(label, "No Lua files or folders");
+    }
+}
+
+static void result_back_clicked(lv_event_t *event)
+{
+    (void)event;
+    lv_screen_load(s_picker_screen);
+}
+
+static void create_lua_file_picker(void)
+{
+    s_picker_screen = lv_obj_create(NULL);
+    lv_obj_set_style_bg_color(s_picker_screen, lv_color_hex(0x071009), 0);
+    lv_obj_set_style_bg_opa(s_picker_screen, LV_OPA_COVER, 0);
+
+    lv_obj_t *title = lv_label_create(s_picker_screen);
+    lv_label_set_text(title, "Open Lua file");
     lv_obj_set_style_text_color(title, lv_color_hex(0xb7e8bd), 0);
     lv_obj_set_style_text_font(title, &lv_font_montserrat_14, 0);
-    lv_obj_align(title, LV_ALIGN_TOP_LEFT, 7, 4);
+    lv_obj_align(title, LV_ALIGN_TOP_LEFT, 7, 5);
 
-    s_output_box = lv_obj_create(screen);
-    lv_obj_set_size(s_output_box, 234, 172);
-    lv_obj_align(s_output_box, LV_ALIGN_TOP_MID, 0, 27);
+    s_picker_path_label = lv_label_create(s_picker_screen);
+    lv_label_set_long_mode(s_picker_path_label, LV_LABEL_LONG_DOT);
+    lv_obj_set_width(s_picker_path_label, 184);
+    lv_obj_set_style_text_color(s_picker_path_label,
+                                lv_color_hex(0xe4f6e5), 0);
+    lv_obj_align(s_picker_path_label, LV_ALIGN_TOP_LEFT, 7, 29);
+
+    lv_obj_t *parent = lv_button_create(s_picker_screen);
+    lv_obj_set_size(parent, 42, 24);
+    lv_obj_align(parent, LV_ALIGN_TOP_RIGHT, -7, 25);
+    lv_obj_add_event_cb(parent, picker_parent_clicked, LV_EVENT_CLICKED, NULL);
+    lv_obj_t *parent_label = lv_label_create(parent);
+    lv_label_set_text(parent_label, "Up");
+    lv_obj_center(parent_label);
+
+    s_picker_list = lv_obj_create(s_picker_screen);
+    lv_obj_set_size(s_picker_list, 230, 258);
+    lv_obj_align(s_picker_list, LV_ALIGN_TOP_MID, 0, 57);
+    lv_obj_set_style_bg_color(s_picker_list, lv_color_hex(0x020603), 0);
+    lv_obj_set_style_border_color(s_picker_list, lv_color_hex(0x23472e), 0);
+    lv_obj_set_style_pad_all(s_picker_list, 4, 0);
+    lv_obj_set_scroll_dir(s_picker_list, LV_DIR_VER);
+    lv_obj_set_scrollbar_mode(s_picker_list, LV_SCROLLBAR_MODE_AUTO);
+
+    s_result_screen = lv_obj_create(NULL);
+    lv_obj_set_style_bg_color(s_result_screen, lv_color_hex(0x071009), 0);
+    lv_obj_set_style_bg_opa(s_result_screen, LV_OPA_COVER, 0);
+
+    s_result_title = lv_label_create(s_result_screen);
+    lv_label_set_long_mode(s_result_title, LV_LABEL_LONG_DOT);
+    lv_obj_set_width(s_result_title, 172);
+    lv_obj_set_style_text_color(s_result_title, lv_color_hex(0xb7e8bd), 0);
+    lv_obj_align(s_result_title, LV_ALIGN_TOP_LEFT, 7, 7);
+
+    lv_obj_t *back = lv_button_create(s_result_screen);
+    lv_obj_set_size(back, 48, 25);
+    lv_obj_align(back, LV_ALIGN_TOP_RIGHT, -7, 3);
+    lv_obj_add_event_cb(back, result_back_clicked, LV_EVENT_CLICKED, NULL);
+    lv_obj_t *back_label = lv_label_create(back);
+    lv_label_set_text(back_label, "Back");
+    lv_obj_center(back_label);
+
+    s_output_box = lv_obj_create(s_result_screen);
+    lv_obj_set_size(s_output_box, 230, 277);
+    lv_obj_align(s_output_box, LV_ALIGN_TOP_MID, 0, 37);
     lv_obj_set_style_bg_color(s_output_box, lv_color_hex(0x020603), 0);
     lv_obj_set_style_border_color(s_output_box, lv_color_hex(0x23472e), 0);
     lv_obj_set_style_border_width(s_output_box, 1, 0);
@@ -1028,42 +2371,18 @@ HB_APP_ENTRY(payload_entry)
     lv_obj_set_scrollbar_mode(s_output_box, LV_SCROLLBAR_MODE_AUTO);
 
     s_output_label = lv_label_create(s_output_box);
-    lv_obj_set_width(s_output_label, 220);
+    lv_obj_set_width(s_output_label, 214);
     lv_label_set_long_mode(s_output_label, LV_LABEL_LONG_WRAP);
     lv_obj_set_style_text_color(s_output_label, lv_color_hex(0xa6e6a8), 0);
     lv_obj_set_style_text_font(s_output_label, &lv_font_montserrat_14, 0);
+}
 
-    s_prompt = lv_label_create(screen);
-    lv_label_set_long_mode(s_prompt, LV_LABEL_LONG_DOT);
-    lv_obj_set_width(s_prompt, 145);
-    lv_obj_set_style_text_color(s_prompt, lv_color_hex(0xe4f6e5), 0);
-    lv_obj_align(s_prompt, LV_ALIGN_TOP_LEFT, 8, 207);
-    update_prompt();
-
-    make_button(screen, "UP", 166, history_up);
-    make_button(screen, "DN", 200, history_down);
-
-    s_input = lv_textarea_create(screen);
-    lv_obj_set_size(s_input, 234, 36);
-    lv_obj_align(s_input, LV_ALIGN_TOP_MID, 0, 230);
-    lv_textarea_set_one_line(s_input, true);
-    lv_textarea_set_max_length(s_input, LINE_CAP - 1);
-    lv_textarea_set_placeholder_text(s_input, "type a command");
-    lv_obj_set_style_bg_color(s_input, lv_color_hex(0x101c12), 0);
-    lv_obj_set_style_text_color(s_input, lv_color_hex(0xf0fff1), 0);
-    lv_obj_set_style_border_color(s_input, lv_color_hex(0x47744e), 0);
-
-    lv_obj_t *keyboard = lv_keyboard_create(screen);
-    lv_obj_set_size(keyboard, 240, 164);
-    lv_obj_align(keyboard, LV_ALIGN_BOTTOM_MID, 0, 0);
-    lv_keyboard_set_mode(keyboard, LV_KEYBOARD_MODE_TEXT_LOWER);
-    lv_keyboard_set_textarea(keyboard, s_input);
-    lv_obj_add_event_cb(keyboard, command_ready, LV_EVENT_READY, NULL);
-
+HB_APP_ENTRY(payload_entry)
+{
     hb_fs_mkdir("/Data");
     hb_fs_mkdir(SHELL_ROOT);
-    output_line("NanoShell: a small NanoOS command app.");
-    output_line("This is not Linux or BusyBox. Type help.");
-    output_line("Sandbox: / maps to /Data/NanoShell.");
+    create_lua_file_picker();
+    picker_refresh();
+    lv_screen_load(s_picker_screen);
     output_refresh();
 }

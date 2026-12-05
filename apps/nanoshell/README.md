@@ -1,31 +1,25 @@
 # NanoShell
 
-NanoShell is a NanoApps LVGL app with a small, Bash-like command interpreter
-and an on-screen QWERTY keyboard. It runs as a NanoOS homebrew app; it is not
-Bash, BusyBox, or a Linux environment.
+NanoShell is a NanoApps LVGL app that opens and runs Lua files through a
+touch-friendly file picker. It starts in `/Data/NanoShell`, lets users browse
+folders and Lua files, and displays script output with a Back button.
 
-The app implements `help`, `clear`, `echo`, `pwd`, `cd`, `ls`, `cat`, `head`,
-`tail`, `mkdir`, `touch`, `rm`, `rmdir`, `cp`, `mv`, `history`, `uname`,
-`uptime`, `selftest`, and `exit`. It supports single/double quotes, command
-separators (`;`), and `echo` output redirection (`>` and `>>`). Pipes, shell
-variables, globbing, scripts, and external executables are not implemented.
-
-All paths are confined to `/Data/NanoShell`; `/` in the prompt is this sandbox
-root. `rm` only removes a single file, `rmdir` only removes empty directories,
-and `cp`/`mv` refuse to overwrite existing files. File reads and copies are
-capped at 2047 bytes. Run `selftest` on the device to exercise tokenization,
-path confinement, copy overwrite protection, and temporary file operations.
+The app embeds Lua 5.4.8. It provides the base, coroutine, math, string, table,
+and UTF-8 libraries. File and operating-system libraries, dynamic module
+loading, an interactive REPL, and a command prompt are not exposed. Scripts
+are limited to 8191 bytes and Lua allocations to 256 KiB. Upstream Lua source
+and its license notice are in `lua/`.
 
 ## Build and package
 
-NanoApps currently documents building on macOS or Linux. Copy this directory
-to `apps/nanoshell` in a NanoApps checkout, then run:
+NanoApps documents building on macOS or Ubuntu. Copy this directory to
+`apps/nanoshell` in a NanoApps checkout, then run:
 
 ```sh
 ./start build nanoshell
 ./start package nanoshell
 ```
 
-The package is `build/packages/nanoshell.zip`; unzip it and copy
-`NanoShell.nanoapp` into the iPod's `Apps` folder, then eject. Alternatively,
-set `NANOAPPS_ROOT` to a NanoApps checkout when invoking the app's Makefile.
+The package is `build/packages/nanoshell.zip`; copy its `NanoShell.nanoapp`
+folder into the iPod's `Apps` folder, then eject. Alternatively, set
+`NANOAPPS_ROOT` to a NanoApps checkout when invoking this app's Makefile.

@@ -10,7 +10,6 @@
 #include "lprefix.h"
 
 
-#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -19,6 +18,19 @@
 
 #include "lauxlib.h"
 #include "lualib.h"
+
+static int lua_ascii_digit(int c) {
+  return c >= '0' && c <= '9';
+}
+
+static int lua_ascii_alnum(int c) {
+  return lua_ascii_digit(c) || (c >= 'a' && c <= 'z') ||
+         (c >= 'A' && c <= 'Z');
+}
+
+static int lua_ascii_upper(int c) {
+  return c >= 'a' && c <= 'z' ? c - ('a' - 'A') : c;
+}
 
 
 static int luaB_print (lua_State *L) {
@@ -63,15 +75,15 @@ static const char *b_str2int (const char *s, int base, lua_Integer *pn) {
   s += strspn(s, SPACECHARS);  /* skip initial spaces */
   if (*s == '-') { s++; neg = 1; }  /* handle sign */
   else if (*s == '+') s++;
-  if (!isalnum((unsigned char)*s))  /* no digit? */
+  if (!lua_ascii_alnum((unsigned char)*s))  /* no digit? */
     return NULL;
   do {
-    int digit = (isdigit((unsigned char)*s)) ? *s - '0'
-                   : (toupper((unsigned char)*s) - 'A') + 10;
+    int digit = (lua_ascii_digit((unsigned char)*s)) ? *s - '0'
+                   : (lua_ascii_upper((unsigned char)*s) - 'A') + 10;
     if (digit >= base) return NULL;  /* invalid numeral */
     n = n * base + digit;
     s++;
-  } while (isalnum((unsigned char)*s));
+  } while (lua_ascii_alnum((unsigned char)*s));
   s += strspn(s, SPACECHARS);  /* skip trailing spaces */
   *pn = (lua_Integer)((neg) ? (0u - n) : n);
   return s;

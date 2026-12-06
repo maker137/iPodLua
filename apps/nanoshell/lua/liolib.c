@@ -300,12 +300,14 @@ static int io_popen (lua_State *L) {
 }
 
 
+#if !defined(LUA_USE_NANOOS)
 static int io_tmpfile (lua_State *L) {
   LStream *p = newfile(L);
   errno = 0;
   p->f = tmpfile();
   return (p->f == NULL) ? luaL_fileresult(L, 0, NULL) : 1;
 }
+#endif
 
 
 static FILE *getiofile (lua_State *L, const char *findex) {
@@ -760,7 +762,9 @@ static const luaL_Reg iolib[] = {
   {"output", io_output},
   {"popen", io_popen},
   {"read", io_read},
+#if !defined(LUA_USE_NANOOS)
   {"tmpfile", io_tmpfile},
+#endif
   {"type", io_type},
   {"write", io_write},
   {NULL, NULL}

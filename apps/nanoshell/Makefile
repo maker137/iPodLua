@@ -23,7 +23,11 @@ LUA_SRCS := \
 	lua/lauxlib.c \
 	lua/lbaselib.c \
 	lua/lcorolib.c \
+	lua/ldblib.c \
+	lua/liolib.c \
+	lua/loadlib.c \
 	lua/lmathlib.c \
+	lua/loslib.c \
 	lua/lstrlib.c \
 	lua/ltablib.c \
 	lua/lutf8lib.c \
@@ -31,7 +35,7 @@ LUA_SRCS := \
 SRCS     := nanoshell.c $(LUA_SRCS)
 LV_SURFACE := 1
 EXTRA_CFLAGS += -Ilua -include lua/nano_lua_port.h \
-	-DLUA_USE_NANO_SNPRINTF
+	-DLUA_USE_NANO_SNPRINTF -DLUA_USE_NANOOS
 
 WORD_RELOC_RUNTIME_DIR ?=
 ifneq ($(strip $(WORD_RELOC_RUNTIME_DIR)),)
@@ -49,9 +53,8 @@ include $(HB_APP_MK)
 
 SDK_LDLIBS := $(LDLIBS)
 ifeq ($(strip $(WORD_RELOC_RUNTIME_DIR)),)
-LDLIBS := -lm -Wl,--start-group -lc -lnosys $(SDK_LDLIBS) \
-	-Wl,-u,__cxa_begin_cleanup -Wl,-u,__cxa_call_unexpected \
-	-Wl,-u,__cxa_type_match -lsupc++ -Wl,--end-group
+LDLIBS := -Wl,--start-group -lm -lc -lnosys $(SDK_LDLIBS) \
+	-Wl,--end-group
 else
 WORD_RELOC_RUNTIME_LIBS := $(addprefix $(WORD_RELOC_RUNTIME_DIR)/, \
 	libc.a libm.a libnosys.a libsupc++.a libgcc.a)

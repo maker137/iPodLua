@@ -4,11 +4,16 @@ NanoShell is a NanoApps LVGL app that opens and runs Lua files through a
 touch-friendly file picker. It starts in `/Data/NanoShell`, lets users browse
 folders and Lua files, and displays script output with a Back button.
 
-The app embeds Lua 5.4.8. It provides the base, coroutine, math, string, table,
-and UTF-8 libraries. File and operating-system libraries, dynamic module
-loading, an interactive REPL, and a command prompt are not exposed. Scripts
-are limited to 8191 bytes and Lua allocations to 256 KiB. Upstream Lua source
-and its license notice are in `lua/`.
+The app embeds Lua 5.4.8 and exposes its base, coroutine, debug, I/O, math,
+operating-system, package, string, table, and UTF-8 libraries. `io.read()` and
+line-format `io.read` pause a script and show an on-screen keyboard; `io.write()`
+and `print()` append to the result view. File operations and `require` use the
+NanoOS filesystem, rooted at `/Data/NanoShell` for relative paths; dynamic C
+modules, `io.popen`, `os.execute`, and `os.exit` are unavailable on this
+platform. Lua source files are read using available device memory rather than
+a fixed 8191-byte buffer, while Lua's allocator remains capped at 256 KiB. The
+built-in file viewer/editor retains its smaller 8191-byte editing limit.
+Upstream Lua source and its license notice are in `lua/`.
 
 ## Build and package
 

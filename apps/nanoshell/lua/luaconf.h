@@ -75,6 +75,11 @@
 #define LUA_USE_DLOPEN
 #endif
 
+#if defined(LUA_USE_NANOOS)
+#undef LUA_USE_POSIX
+#undef LUA_USE_DLOPEN
+#endif
+
 
 /*
 @@ LUAI_IS32INT is true iff 'int' has (at least) 32 bits.
@@ -593,7 +598,9 @@
 @@ l_sprintf is equivalent to 'snprintf' or 'sprintf' in C89.
 ** (All uses in Lua have only one format item.)
 */
-#if !defined(LUA_USE_C89)
+#if defined(LUA_USE_NANO_SNPRINTF)
+#define l_sprintf(s,sz,f,i)	lv_snprintf(s,sz,f,i)
+#elif !defined(LUA_USE_C89)
 #define l_sprintf(s,sz,f,i)	snprintf(s,sz,f,i)
 #else
 #define l_sprintf(s,sz,f,i)	((void)(sz), sprintf(s,f,i))
@@ -667,7 +674,9 @@
 ** Change that if you do not want to use C locales. (Code using this
 ** macro must include the header 'locale.h'.)
 */
-#if !defined(lua_getlocaledecpoint)
+#if defined(LUA_USE_NANO_SNPRINTF)
+#define lua_getlocaledecpoint()		'.'
+#elif !defined(lua_getlocaledecpoint)
 #define lua_getlocaledecpoint()		(localeconv()->decimal_point[0])
 #endif
 

@@ -10,10 +10,8 @@
 #include "lprefix.h"
 
 
-#include <ctype.h>
 #include <float.h>
 #include <limits.h>
-#include <locale.h>
 #include <math.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -24,6 +22,51 @@
 
 #include "lauxlib.h"
 #include "lualib.h"
+
+static int ascii_alpha(int value) {
+  int c = (unsigned char)value;
+  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+}
+
+static int ascii_digit(int value) {
+  int c = (unsigned char)value;
+  return c >= '0' && c <= '9';
+}
+
+static int ascii_lower(int value) {
+  int c = (unsigned char)value;
+  return c >= 'A' && c <= 'Z' ? c + ('a' - 'A') : c;
+}
+
+static int ascii_upper(int value) {
+  int c = (unsigned char)value;
+  return c >= 'a' && c <= 'z' ? c - ('a' - 'A') : c;
+}
+
+static int ascii_control(int value) {
+  int c = (unsigned char)value;
+  return c < 0x20 || c == 0x7f;
+}
+
+static int ascii_space(int value) {
+  int c = (unsigned char)value;
+  return c == ' ' || (c >= '\t' && c <= '\r');
+}
+
+static int ascii_graph(int value) {
+  int c = (unsigned char)value;
+  return c > 0x20 && c <= 0x7e;
+}
+
+static int ascii_punct(int value) {
+  return ascii_graph(value) && !ascii_alpha(value) && !ascii_digit(value);
+}
+
+static int ascii_xdigit(int value) {
+  int c = (unsigned char)value;
+  return ascii_digit(c) || (c >= 'a' && c <= 'f') ||
+         (c >= 'A' && c <= 'F');
+}
 
 
 /*
@@ -128,7 +171,7 @@ static int str_lower (lua_State *L) {
   const char *s = luaL_checklstring(L, 1, &l);
   char *p = luaL_buffinitsize(L, &b, l);
   for (i=0; i<l; i++)
-    p[i] = tolower(uchar(s[i]));
+    p[i] = ascii_lower(uchar(s[i]));
   luaL_pushresultsize(&b, l);
   return 1;
 }
@@ -141,7 +184,7 @@ static int str_upper (lua_State *L) {
   const char *s = luaL_checklstring(L, 1, &l);
   char *p = luaL_buffinitsize(L, &b, l);
   for (i=0; i<l; i++)
-    p[i] = toupper(uchar(s[i]));
+    p[i] = ascii_upper(uchar(s[i]));
   luaL_pushresultsize(&b, l);
   return 1;
 }
@@ -426,21 +469,21 @@ static const char *classend (MatchState *ms, const char *p) {
 
 static int match_class (int c, int cl) {
   int res;
-  switch (tolower(cl)) {
-    case 'a' : res = isalpha(c); break;
-    case 'c' : res = iscntrl(c); break;
-    case 'd' : res = isdigit(c); break;
-    case 'g' : res = isgraph(c); break;
-    case 'l' : res = islower(c); break;
-    case 'p' : res = ispunct(c); break;
-    case 's' : res = isspace(c); break;
-    case 'u' : res = isupper(c); break;
-    case 'w' : res = isalnum(c); break;
-    case 'x' : res = isxdigit(c); break;
+  switch (ascii_lower(cl)) {
+    case 'a' : res = ascii_alpha(c); break;
+    case 'c' : res = ascii_control(c); break;
+    case 'd' : res = ascii_digit(c); break;
+    case 'g' : res = ascii_graph(c); break;
+    case 'l' : res = ascii_alpha(c) && ascii_lower(c) == c; break;
+    case 'p' : res = ascii_punct(c); break;
+    case 's' : res = ascii_space(c); break;
+    case 'u' : res = ascii_alpha(c) && ascii_upper(c) == c; break;
+    case 'w' : res = ascii_alpha(c) || ascii_digit(c); break;
+    case 'x' : res = ascii_xdigit(c); break;
     case 'z' : res = (c == 0); break;  /* deprecated option */
     default: return (cl == c);
   }
-  return (islower(cl) ? res : !res);
+  return (ascii_lower(cl) == cl ? res : !res);
 }
 
 
@@ -881,7 +924,7 @@ static void add_s (MatchState *ms, luaL_Buffer *b, const char *s,
       luaL_addchar(b, *p);
     else if (*p == '0')  /* '%0' */
         luaL_addlstring(b, s, e - s);
-    else if (isdigit(uchar(*p))) {  /* '%n' */
+    else if (ascii_digit(uchar(*p))) {  /* '%n' */
       const char *cap;
       ptrdiff_t resl = get_onecapture(ms, *p - '1', s, e, &cap);
       if (resl == CAP_POSITION)
@@ -1059,7 +1102,7 @@ static int lua_number2strx (lua_State *L, char *buff, int sz,
   if (fmt[SIZELENMOD] == 'A') {
     int i;
     for (i = 0; i < n; i++)
-      buff[i] = toupper(uchar(buff[i]));
+      buff[i] = ascii_upper(uchar(buff[i]));
   }
   else if (l_unlikely(fmt[SIZELENMOD] != 'a'))
     return luaL_error(L, "modifiers for format '%%a'/'%%A' not implemented");
@@ -1126,9 +1169,9 @@ static void addquoted (luaL_Buffer *b, const char *s, size_t len) {
       luaL_addchar(b, '\\');
       luaL_addchar(b, *s);
     }
-    else if (iscntrl(uchar(*s))) {
+    else if (ascii_control(uchar(*s))) {
       char buff[10];
-      if (!isdigit(uchar(*(s+1))))
+      if (!ascii_digit(uchar(*(s+1))))
         l_sprintf(buff, sizeof(buff), "\\%d", (int)uchar(*s));
       else
         l_sprintf(buff, sizeof(buff), "\\%03d", (int)uchar(*s));
@@ -1208,9 +1251,9 @@ static void addliteral (lua_State *L, luaL_Buffer *b, int arg) {
 
 
 static const char *get2digits (const char *s) {
-  if (isdigit(uchar(*s))) {
+  if (ascii_digit(uchar(*s))) {
     s++;
-    if (isdigit(uchar(*s))) s++;  /* (2 digits at most) */
+    if (ascii_digit(uchar(*s))) s++;  /* (2 digits at most) */
   }
   return s;
 }
@@ -1233,7 +1276,7 @@ static void checkformat (lua_State *L, const char *form, const char *flags,
       spec = get2digits(spec);  /* skip precision */
     }
   }
-  if (!isalpha(uchar(*spec)))  /* did not go to the end? */
+  if (!ascii_alpha(uchar(*spec)))  /* did not go to the end? */
     luaL_error(L, "invalid conversion specification: '%s'", form);
 }
 

@@ -32,6 +32,15 @@ typedef union {
 
 static uint32_t s_lua_memory_used;
 
+static int lua_nano_io_read(lua_State *state);
+static int lua_nano_io_read_file(lua_State *state, int file_index,
+                                 int first_format, int last_format);
+static int lua_nano_io_tmpfile(lua_State *state);
+static int lua_nano_os_unavailable(lua_State *state);
+static int lua_nano_os_exit(lua_State *state);
+static void lua_cleanup_temp_files(void);
+int lua_nano_os_tmpname(lua_State *state);
+
 typedef enum {
     TOKEN_WORD,
     TOKEN_SEMICOLON,
@@ -102,7 +111,19 @@ static lv_obj_t *s_picker_path_label;
 static lv_obj_t *s_picker_list;
 static lv_obj_t *s_result_screen;
 static lv_obj_t *s_result_title;
+static lv_obj_t *s_lua_input;
+static lv_obj_t *s_lua_keyboard;
+static lua_State *s_running_lua_state;
+static lua_State *s_running_lua_thread;
+static bool s_lua_waiting_input;
+static bool s_lua_input_keep_newline;
+static bool s_lua_test_mode;
+static uint32_t s_lua_tmp_counter;
+static char s_lua_temporary_files[8][PATH_CAP];
+static int s_lua_temporary_file_count;
 static int s_lua_entry_count;
+
+static char *load_lua_source(const char *path, uint32_t *source_size);
 
 static uint32_t text_length(const char *text)
 {
@@ -707,7 +728,7 @@ static bool load_file(const char *path, uint32_t *size)
     }
     uint32_t expected = hb_fs_size(path);
     if (expected >= FILE_CAP) {
-        output_line("file too large (8191 byte limit)");
+        output_line("file too large for the built-in file view/editor");
         return false;
     }
     uint32_t got = hb_fs_read(path, s_file, expected);
@@ -1199,6 +1220,26 @@ static int lua_open_nano_libraries(lua_State *state)
     lua_pop(state, 1);
     luaL_requiref(state, LUA_UTF8LIBNAME, luaopen_utf8, 1);
     lua_pop(state, 1);
+    luaL_requiref(state, LUA_IOLIBNAME, luaopen_io, 1);
+    lua_pop(state, 1);
+    lua_getglobal(state, "io");
+    lua_pushcfunction(state, lua_nano_io_read);
+    lua_setfield(state, -2, "read");
+    lua_pushcfunction(state, lua_nano_io_tmpfile);
+    lua_setfield(state, -2, "tmpfile");
+    lua_pop(state, 1);
+    luaL_requiref(state, LUA_OSLIBNAME, luaopen_os, 1);
+    lua_pop(state, 1);
+    lua_getglobal(state, "os");
+    lua_pushcfunction(state, lua_nano_os_unavailable);
+    lua_setfield(state, -2, "execute");
+    lua_pushcfunction(state, lua_nano_os_exit);
+    lua_setfield(state, -2, "exit");
+    lua_pop(state, 1);
+    luaL_requiref(state, LUA_DBLIBNAME, luaopen_debug, 1);
+    lua_pop(state, 1);
+    luaL_requiref(state, LUA_LOADLIBNAME, luaopen_package, 1);
+    lua_pop(state, 1);
     return 0;
 }
 
@@ -1212,6 +1253,7 @@ static void lua_report_error(lua_State *state)
 
 static bool lua_initialize(lua_State *state)
 {
+    s_lua_temporary_file_count = 0;
     lua_pushcfunction(state, lua_open_nano_libraries);
     if (lua_pcall(state, 0, 0, 0) != LUA_OK) {
         lua_report_error(state);
@@ -1229,14 +1271,171 @@ static int lua_run_chunk(lua_State *state, const char *source, size_t length,
     return status;
 }
 
+static int lua_nano_io_read_continue(lua_State *state, int status,
+                                     lua_KContext context)
+{
+    (void)state;
+    (void)status;
+    (void)context;
+    return 1;
+}
+
+static int lua_nano_io_read(lua_State *state)
+{
+    int arguments = lua_gettop(state);
+    if (arguments > 0 &&
+        luaL_testudata(state, 1, LUA_FILEHANDLE) != NULL)
+        return lua_nano_io_read_file(state, 1, 2, arguments);
+
+    lua_getglobal(state, "io");
+    lua_getfield(state, -1, "input");
+    lua_call(state, 0, 1);
+    int input_index = lua_absindex(state, -1);
+    lua_getglobal(state, "io");
+    lua_getfield(state, -1, "stdin");
+    bool is_stdin = lua_rawequal(state, input_index, -1);
+    lua_pop(state, 1);
+    lua_remove(state, -1);
+    lua_remove(state, -2);
+    input_index = lua_absindex(state, -1);
+    if (!is_stdin)
+        return lua_nano_io_read_file(state, input_index, 1, arguments);
+    lua_pop(state, 1);
+
+    const char *format = luaL_optstring(state, 1, "*l");
+    if (!lua_isyieldable(state))
+        return luaL_error(state, "io.read requires a running Lua script");
+    if (s_running_lua_thread && state != s_running_lua_thread)
+        return luaL_error(state,
+                          "keyboard input is only supported by the main script");
+    if (lua_gettop(state) > 1)
+        return luaL_error(state, "io.read accepts one line format");
+    if (!text_equal(format, "*l") && !text_equal(format, "*L") &&
+        !text_equal(format, "l") && !text_equal(format, "L"))
+        return luaL_error(state, "NanoShell io.read supports line input only");
+
+    s_lua_input_keep_newline =
+        text_equal(format, "*L") || text_equal(format, "L");
+    s_lua_waiting_input = true;
+    if (!s_lua_test_mode) output_text("input> ");
+    return lua_yieldk(state, 0, 0, lua_nano_io_read_continue);
+}
+
+static int lua_nano_io_read_file(lua_State *state, int file_index,
+                                 int first_format, int last_format)
+{
+    int original_top = lua_gettop(state);
+    file_index = lua_absindex(state, file_index);
+    lua_getfield(state, file_index, "read");
+    lua_pushvalue(state, file_index);
+    int arguments = 1;
+    for (int i = first_format; i <= last_format; i++) {
+        lua_pushvalue(state, i);
+        arguments++;
+    }
+    lua_call(state, arguments, LUA_MULTRET);
+    return lua_gettop(state) - original_top;
+}
+
+static int lua_nano_os_unavailable(lua_State *state)
+{
+    (void)state;
+    lua_pushnil(state);
+    lua_pushliteral(state, "process execution is unavailable on NanoOS");
+    lua_pushinteger(state, 1);
+    return 3;
+}
+
+static int lua_nano_os_exit(lua_State *state)
+{
+    return luaL_error(state, "os.exit cannot terminate a NanoShell app");
+}
+
+int lua_nano_os_tmpname(lua_State *state)
+{
+    for (uint32_t attempt = 0; attempt < 16; attempt++) {
+        char path[PATH_CAP];
+        char uptime[12];
+        char sequence[12];
+        uint32_t used = 0;
+        number_to_text(hb_time_uptime_ms(), uptime, sizeof uptime);
+        number_to_text(++s_lua_tmp_counter, sequence, sizeof sequence);
+        if (!append_bytes(path, &used, sizeof path, SHELL_ROOT,
+                          text_length(SHELL_ROOT)) ||
+            !append_bytes(path, &used, sizeof path, "/.lua-tmp-", 10) ||
+            !append_bytes(path, &used, sizeof path, uptime,
+                          text_length(uptime)) ||
+            !append_bytes(path, &used, sizeof path, "-", 1) ||
+            !append_bytes(path, &used, sizeof path, sequence,
+                          text_length(sequence)))
+            return luaL_error(state, "temporary path is too long");
+        if (!hb_fs_exists(path)) {
+            lua_pushstring(state, path);
+            return 1;
+        }
+    }
+    return luaL_error(state, "unable to generate a temporary path");
+}
+
+static int lua_nano_io_tmpfile(lua_State *state)
+{
+    if (lua_gettop(state) != 0)
+        return luaL_error(state, "io.tmpfile takes no arguments");
+    lua_nano_os_tmpname(state);
+    int path_index = lua_absindex(state, -1);
+    if (s_lua_temporary_file_count >=
+        (int)(sizeof s_lua_temporary_files / sizeof s_lua_temporary_files[0]))
+        return luaL_error(state, "too many open temporary files");
+
+    lua_getglobal(state, "io");
+    lua_getfield(state, -1, "open");
+    lua_pushvalue(state, path_index);
+    lua_pushliteral(state, "w+");
+    if (lua_pcall(state, 2, 1, 0) != LUA_OK)
+        return lua_error(state);
+    if (lua_isnil(state, -1))
+        return luaL_error(state, "unable to open temporary file");
+
+    text_copy(s_lua_temporary_files[s_lua_temporary_file_count],
+              lua_tostring(state, path_index), PATH_CAP);
+    s_lua_temporary_file_count++;
+    return 1;
+}
+
+static void lua_cleanup_temp_files(void)
+{
+    for (int i = 0; i < s_lua_temporary_file_count; i++) {
+        if (!hb_fs_remove(s_lua_temporary_files[i]))
+            output_line("Failed to remove a Lua temporary file");
+    }
+    s_lua_temporary_file_count = 0;
+}
+
 static bool test_lua_runtime(void)
 {
     static const char source[] =
         "local values = { 19, 23 }; "
         "local function add(a, b) return a + b end; "
+        "local path = os.tmpname(); "
+        "local file = io.open(path, 'w'); "
+        "if not file then return false end; "
+        "assert(file:write('NanoOS')); assert(file:close()); "
+        "file = assert(io.open(path, 'r')); "
+        "local contents = file:read('*a'); assert(file:close()); "
+        "assert(os.remove(path)); "
+        "local temporary = assert(io.tmpfile()); "
+        "assert(temporary:write('temporary')); "
+        "assert(temporary:seek('set', 0) == 0); "
+        "assert(temporary:read('*a') == 'temporary'); "
+        "assert(temporary:close()); "
+        "package.preload.nano_shell_test = function() return 7 end; "
         "return add(values[1], values[2]) == 42 and "
-        "_VERSION == 'Lua 5.4' and io == nil and os == nil and "
-        "package == nil and debug == nil and loadfile == nil and dofile == nil";
+        "contents == 'NanoOS' and "
+        "require('nano_shell_test') == 7 and "
+        "_VERSION == 'Lua 5.4' and type(io) == 'table' and "
+        "type(os) == 'table' and type(package) == 'table' and "
+        "type(debug) == 'table' and type(require) == 'function' and "
+        "type(loadfile) == 'function' and type(dofile) == 'function'";
     lua_State *state = lua_newstate(lua_heap_allocator, NULL);
     if (!state) return false;
 
@@ -1246,7 +1445,58 @@ static bool test_lua_runtime(void)
                            "=selftest", 1) == LUA_OK &&
              lua_toboolean(state, -1);
     }
+    if (ok) {
+        const uint32_t large_size = FILE_CAP;
+        const char suffix[] = "return true";
+        char path[PATH_CAP];
+        char *large_script = hb_os_alloc(large_size);
+        char *loaded_script = NULL;
+        uint32_t loaded_size = 0;
+        uint32_t top = (uint32_t)lua_gettop(state);
+        bool path_ok = lua_nano_os_tmpname(state) == 1;
+        if (path_ok) {
+            text_copy(path, lua_tostring(state, -1), sizeof path);
+            lua_settop(state, (int)top);
+        }
+        ok = path_ok && large_script != NULL;
+        if (ok) {
+            for (uint32_t i = 0; i < large_size; i++) large_script[i] = ' ';
+            uint32_t suffix_length = (uint32_t)sizeof suffix - 1;
+            for (uint32_t i = 0; i < suffix_length; i++)
+                large_script[large_size - suffix_length + i] = suffix[i];
+            ok = hb_fs_write(path, large_script, large_size);
+        }
+        if (ok) {
+            loaded_script = load_lua_source(path, &loaded_size);
+            ok = loaded_script != NULL && loaded_size == large_size &&
+                 lua_run_chunk(state, loaded_script, loaded_size,
+                               "=large-selftest", 1) == LUA_OK &&
+                 lua_toboolean(state, -1);
+        }
+        if (loaded_script) hb_os_free(loaded_script);
+        if (large_script) hb_os_free(large_script);
+        if (path_ok) hb_fs_remove(path);
+    }
+    if (ok) {
+        lua_State *thread = lua_newthread(state);
+        lua_getglobal(thread, "io");
+        lua_getfield(thread, -1, "read");
+        lua_remove(thread, -2);
+        int result_count = 0;
+        s_lua_test_mode = true;
+        int status = lua_resume(thread, NULL, 0, &result_count);
+        ok = status == LUA_YIELD && s_lua_waiting_input;
+        if (ok) {
+            lua_pushliteral(thread, "NanoOS");
+            status = lua_resume(thread, NULL, 1, &result_count);
+            ok = status == LUA_OK && result_count == 1 &&
+                 text_equal(lua_tostring(thread, -1), "NanoOS");
+        }
+        s_lua_test_mode = false;
+        s_lua_waiting_input = false;
+    }
     lua_close(state);
+    lua_cleanup_temp_files();
     return ok && s_lua_memory_used == 0;
 }
 
@@ -1273,6 +1523,7 @@ static void command_lua(int argc, const token_t *tokens)
     const char *chunk_name;
     size_t source_length;
     uint32_t file_size = 0;
+    char *file_source = NULL;
     char path[PATH_CAP];
     char display[PATH_CAP];
     if (evaluate) {
@@ -1280,12 +1531,16 @@ static void command_lua(int argc, const token_t *tokens)
         source_length = text_length(source);
         chunk_name = "=(command line)";
     } else {
-        if (!path_for_token(tokens[1].text, path, display) ||
-            !load_file(path, &file_size)) {
+        if (!path_for_token(tokens[1].text, path, display)) {
             s_last_status = 1;
             return;
         }
-        source = s_file;
+        file_source = load_lua_source(path, &file_size);
+        if (!file_source) {
+            s_last_status = 1;
+            return;
+        }
+        source = file_source;
         source_length = file_size;
         chunk_name = display;
     }
@@ -1294,6 +1549,7 @@ static void command_lua(int argc, const token_t *tokens)
     lua_State *state = lua_newstate(lua_heap_allocator, NULL);
     if (!state) {
         output_line("Lua allocation failed (256 KiB memory limit)");
+        if (file_source) hb_os_free(file_source);
         s_last_status = 1;
         return;
     }
@@ -1308,6 +1564,8 @@ static void command_lua(int argc, const token_t *tokens)
         s_last_status = 1;
     }
     lua_close(state);
+    lua_cleanup_temp_files();
+    if (file_source) hb_os_free(file_source);
     if (s_lua_memory_used != 0) {
         output_line("Lua cleanup left allocated memory");
         s_last_status = 1;
@@ -2160,6 +2418,168 @@ static bool is_lua_file(const char *name)
            (extension[3] == 'a' || extension[3] == 'A');
 }
 
+static char *load_lua_source(const char *path, uint32_t *source_size)
+{
+    if (!hb_fs_exists(path) || hb_fs_is_dir(path)) {
+        output_line("Unable to open Lua file");
+        return NULL;
+    }
+
+    uint32_t size = hb_fs_size(path);
+    if (size == 0xffffffffu) {
+        output_line("Lua file is too large for this device");
+        return NULL;
+    }
+    char *source = hb_os_alloc(size + 1);
+    if (!source) {
+        output_line("Not enough memory to read Lua file");
+        return NULL;
+    }
+    if (size && hb_fs_read_chunked(path, source, size) != size) {
+        hb_os_free(source);
+        output_line("Unable to read Lua file");
+        return NULL;
+    }
+    source[size] = 0;
+    *source_size = size;
+    return source;
+}
+
+static void lua_set_input_visible(bool visible)
+{
+    if (!s_lua_input || !s_lua_keyboard) return;
+    if (visible) {
+        lv_obj_set_height(s_output_box, 166);
+        lv_obj_clear_flag(s_lua_input, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_clear_flag(s_lua_keyboard, LV_OBJ_FLAG_HIDDEN);
+        lv_keyboard_set_textarea(s_lua_keyboard, s_lua_input);
+    } else {
+        lv_obj_add_flag(s_lua_input, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(s_lua_keyboard, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_set_height(s_output_box, 277);
+    }
+}
+
+static void lua_finish_run(int status, int result_count)
+{
+    if (status == LUA_YIELD && s_lua_waiting_input) {
+        lua_set_input_visible(true);
+        output_refresh();
+        return;
+    }
+    if (status == LUA_YIELD)
+        output_line("Script yielded without requesting keyboard input");
+    else if (status != LUA_OK)
+        lua_report_error(s_running_lua_thread);
+    else if (result_count > 0) {
+        for (int i = result_count; i > 0; i--) {
+            size_t length = 0;
+            const char *text = luaL_tolstring(s_running_lua_thread, -i,
+                                               &length);
+            output_append(text, (uint32_t)length);
+            if (i > 1) output_text("\t");
+            lua_pop(s_running_lua_thread, 1);
+        }
+        output_text("\n");
+    }
+
+    lua_State *state = s_running_lua_state;
+    s_running_lua_state = NULL;
+    s_running_lua_thread = NULL;
+    s_lua_waiting_input = false;
+    lua_close(state);
+    lua_cleanup_temp_files();
+    lua_nano_fs_set_cwd(SHELL_ROOT);
+    lua_set_input_visible(false);
+    if (s_lua_memory_used != 0)
+        output_line("Lua cleanup left allocated memory");
+    if (!s_output[0])
+        output_line(status == LUA_OK ? "Script completed with no output"
+                                     : "Script failed");
+    output_refresh();
+}
+
+static void lua_resume_running(int arguments)
+{
+    int result_count = 0;
+    s_lua_waiting_input = false;
+    int status = lua_resume(s_running_lua_thread, NULL, arguments,
+                            &result_count);
+    lua_finish_run(status, result_count);
+}
+
+static void lua_input_ready(lv_event_t *event)
+{
+    (void)event;
+    if (!s_running_lua_thread || !s_lua_waiting_input) return;
+
+    char line[LINE_CAP + 1];
+    text_copy(line, lv_textarea_get_text(s_lua_input), sizeof line);
+    lv_textarea_set_text(s_lua_input, "");
+    output_line(line);
+    lua_set_input_visible(false);
+    uint32_t length = text_length(line);
+    if (s_lua_input_keep_newline && length + 1 < sizeof line) {
+        line[length++] = '\n';
+        line[length] = 0;
+    }
+    lua_pushlstring(s_running_lua_thread, line, length);
+    lua_resume_running(1);
+}
+
+static void lua_set_working_directory(const char *path)
+{
+    char directory[PATH_CAP];
+    text_copy(directory, path, sizeof directory);
+    uint32_t length = text_length(directory);
+    while (length && directory[length - 1] != '/') length--;
+    if (length > 1) directory[length - 1] = 0;
+    else text_copy(directory, SHELL_ROOT, sizeof directory);
+    if (!lua_nano_fs_set_cwd(directory))
+        lua_nano_fs_set_cwd(SHELL_ROOT);
+}
+
+static bool lua_start_run(const char *source, size_t source_size,
+                          const char *chunk_name)
+{
+    s_lua_memory_used = 0;
+    s_running_lua_thread = NULL;
+    s_lua_waiting_input = false;
+    s_lua_temporary_file_count = 0;
+    s_running_lua_state = lua_newstate(lua_heap_allocator, NULL);
+    if (!s_running_lua_state) {
+        output_line("Lua allocation failed (256 KiB memory limit)");
+        return false;
+    }
+
+    if (!lua_initialize(s_running_lua_state)) {
+        lua_close(s_running_lua_state);
+        s_running_lua_state = NULL;
+        s_running_lua_thread = NULL;
+        lua_cleanup_temp_files();
+        if (s_lua_memory_used != 0)
+            output_line("Lua cleanup left allocated memory");
+        return false;
+    }
+
+    s_running_lua_thread = lua_newthread(s_running_lua_state);
+    int status = luaL_loadbufferx(s_running_lua_state, source, source_size,
+                                  chunk_name, NULL);
+    if (status != LUA_OK) {
+        lua_report_error(s_running_lua_state);
+        lua_close(s_running_lua_state);
+        s_running_lua_state = NULL;
+        s_running_lua_thread = NULL;
+        lua_cleanup_temp_files();
+        if (s_lua_memory_used != 0)
+            output_line("Lua cleanup left allocated memory");
+        return false;
+    }
+    lua_xmove(s_running_lua_state, s_running_lua_thread, 1);
+    lua_resume_running(0);
+    return true;
+}
+
 static void picker_refresh(void);
 
 static void run_lua_file(const char *path)
@@ -2167,47 +2587,18 @@ static void run_lua_file(const char *path)
     s_output[0] = 0;
     lv_label_set_text(s_result_title, path);
     lv_screen_load(s_result_screen);
+    lua_set_input_visible(false);
 
-    if (!hb_fs_exists(path) || hb_fs_is_dir(path)) {
-        output_line("Unable to open Lua file");
+    uint32_t source_size = 0;
+    char *source = load_lua_source(path, &source_size);
+    if (!source) {
         output_refresh();
         return;
     }
-
-    uint32_t file_size = hb_fs_size(path);
-    if (file_size >= FILE_CAP) {
-        output_line("Lua file exceeds the 8191 byte limit");
-        output_refresh();
-        return;
-    }
-    uint32_t bytes_read = hb_fs_read(path, s_file, file_size);
-    if (bytes_read != file_size) {
-        output_line("Unable to read Lua file");
-        output_refresh();
-        return;
-    }
-    s_file[bytes_read] = 0;
-
-    s_lua_memory_used = 0;
-    lua_State *state = lua_newstate(lua_heap_allocator, NULL);
-    if (!state) {
-        output_line("Lua allocation failed (256 KiB memory limit)");
-        output_refresh();
-        return;
-    }
-
-    bool initialized = lua_initialize(state);
-    int status = initialized
-        ? lua_run_chunk(state, s_file, bytes_read, path, 0)
-        : LUA_ERRRUN;
-    if (status != LUA_OK && initialized)
-        lua_report_error(state);
-    lua_close(state);
-    if (s_lua_memory_used != 0)
-        output_line("Lua cleanup left allocated memory");
-    if (!s_output[0])
-        output_line(status == LUA_OK ? "Script completed with no output"
-                                     : "Script failed");
+    lua_set_working_directory(path);
+    lua_start_run(source, source_size, path);
+    hb_os_free(source);
+    if (!s_running_lua_state) lua_nano_fs_set_cwd(SHELL_ROOT);
     output_refresh();
 }
 
@@ -2303,6 +2694,16 @@ static void picker_refresh(void)
 static void result_back_clicked(lv_event_t *event)
 {
     (void)event;
+    if (s_running_lua_state) {
+        lua_close(s_running_lua_state);
+        s_running_lua_state = NULL;
+        s_running_lua_thread = NULL;
+        s_lua_waiting_input = false;
+        lua_cleanup_temp_files();
+        if (s_lua_memory_used != 0)
+            output_line("Lua cleanup left allocated memory");
+        lua_nano_fs_set_cwd(SHELL_ROOT);
+    }
     lv_screen_load(s_picker_screen);
 }
 
@@ -2375,6 +2776,21 @@ static void create_lua_file_picker(void)
     lv_label_set_long_mode(s_output_label, LV_LABEL_LONG_WRAP);
     lv_obj_set_style_text_color(s_output_label, lv_color_hex(0xa6e6a8), 0);
     lv_obj_set_style_text_font(s_output_label, &lv_font_montserrat_14, 0);
+
+    s_lua_input = lv_textarea_create(s_result_screen);
+    lv_obj_set_size(s_lua_input, 230, 34);
+    lv_obj_align(s_lua_input, LV_ALIGN_TOP_MID, 0, 208);
+    lv_textarea_set_one_line(s_lua_input, true);
+    lv_textarea_set_max_length(s_lua_input, LINE_CAP - 1);
+    lv_textarea_set_placeholder_text(s_lua_input, "Script input");
+
+    s_lua_keyboard = lv_keyboard_create(s_result_screen);
+    lv_obj_set_size(s_lua_keyboard, 240, 185);
+    lv_obj_align(s_lua_keyboard, LV_ALIGN_BOTTOM_MID, 0, 0);
+    lv_keyboard_set_mode(s_lua_keyboard, LV_KEYBOARD_MODE_TEXT_LOWER);
+    lv_keyboard_set_textarea(s_lua_keyboard, s_lua_input);
+    lv_obj_add_event_cb(s_lua_keyboard, lua_input_ready, LV_EVENT_READY, NULL);
+    lua_set_input_visible(false);
 }
 
 HB_APP_ENTRY(payload_entry)

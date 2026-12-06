@@ -401,7 +401,7 @@ static int os_setlocale (lua_State *L) {
 
 static int os_exit (lua_State *L) {
 #if defined(LUA_USE_NANOOS)
-  return luaL_error(L, "os.exit cannot terminate a NanoShell app");
+  return luaL_error(L, "os.exit cannot terminate an iPodLua app");
 #else
   int status;
   if (lua_isboolean(L, 1))

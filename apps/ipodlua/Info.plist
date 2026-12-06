@@ -1,9 +1,9 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0">
 <dict>
-	<key>CFBundleIdentifier</key>	<string>org.nanoapps.nanoshell</string>
-	<key>CFBundleName</key>		<string>NanoShell</string>
-	<key>CFBundleExecutable</key>	<string>nanoshell</string>
+	<key>CFBundleIdentifier</key>	<string>org.nanoapps.ipodlua</string>
+	<key>CFBundleName</key>		<string>iPodLua</string>
+	<key>CFBundleExecutable</key>	<string>ipodlua</string>
 	<key>HBAppKind</key>			<integer>1</integer>
 	<key>HBIconGlyph</key>		<string>terminal</string>
 	<key>HBIconColor</key>		<string>#287a45</string>

@@ -11,7 +11,7 @@
 
 #define NANO_FS_HANDLE_COUNT 8
 #define NANO_FS_PATH_CAP 256
-#define NANO_FS_ROOT "/Data/NanoShell"
+#define NANO_FS_ROOT "/Data/iPodLua"
 
 typedef struct {
     char path[NANO_FS_PATH_CAP];

@@ -1,4 +1,4 @@
-APP_NAME := nanoshell
+APP_NAME := ipodlua
 LUA_SRCS := \
 	lua/lapi.c \
 	lua/lcode.c \
@@ -32,7 +32,7 @@ LUA_SRCS := \
 	lua/ltablib.c \
 	lua/lutf8lib.c \
 	lua/nano_lua_port.c
-SRCS     := nanoshell.c $(LUA_SRCS)
+SRCS     := ipodlua.c $(LUA_SRCS)
 LV_SURFACE := 1
 EXTRA_CFLAGS += -Ilua -include lua/nano_lua_port.h \
 	-DLUA_USE_NANO_SNPRINTF -DLUA_USE_NANOOS

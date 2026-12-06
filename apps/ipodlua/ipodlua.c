@@ -5,7 +5,7 @@
 #include "lauxlib.h"
 #include "lualib.h"
 
-#define SHELL_ROOT       "/Data/NanoShell"
+#define SHELL_ROOT       "/Data/iPodLua"
 #define PATH_CAP         256
 #define PART_CAP         64
 #define MAX_PARTS        24
@@ -606,7 +606,7 @@ static bool capture_command(const char *command, char *output,
             return true;
         }
         if (count == 2 && token_is_word(&tokens[1], "-a")) {
-            text_copy(output, "NanoOS iPod nano 7 NanoShell", capacity);
+            text_copy(output, "NanoOS iPod nano 7 iPodLua", capacity);
             return true;
         }
     }
@@ -1095,8 +1095,8 @@ static void command_history(void)
 
 static void command_help(void)
 {
-    output_line("NanoShell: a compact NanoOS command environment.");
-    output_line("Files are confined to /Data/NanoShell (shown as /).");
+    output_line("iPodLua: a compact NanoOS command environment.");
+    output_line("Files are confined to /Data/iPodLua (shown as /).");
     output_line("help clear echo printf pwd cd ls cat head tail");
     output_line("mkdir touch rm rmdir cp mv history uname uptime");
     output_line("export unset test sh/source lua microfetch vi selftest exit");
@@ -1191,10 +1191,10 @@ static void command_microfetch(void)
                    sizeof free_heap_kb);
     number_to_text(hb_os_heap_largest() / 1024, largest_heap_kb,
                    sizeof largest_heap_kb);
-    output_line("       .--.      NanoShell");
+    output_line("       .--.      iPodLua");
     output_line("      |o_o |     NanoOS");
     output_line("      |:_/ |     Device: iPod nano 7");
-    output_line("     //   \\ \\    Shell: NanoShell");
+    output_line("     //   \\ \\    Shell: iPodLua");
     output_text("    (|     | )   Uptime: ");
     output_text(uptime);
     output_line(" seconds");
@@ -1312,7 +1312,7 @@ static int lua_nano_io_read(lua_State *state)
         return luaL_error(state, "io.read accepts one line format");
     if (!text_equal(format, "*l") && !text_equal(format, "*L") &&
         !text_equal(format, "l") && !text_equal(format, "L"))
-        return luaL_error(state, "NanoShell io.read supports line input only");
+        return luaL_error(state, "iPodLua io.read supports line input only");
 
     s_lua_input_keep_newline =
         text_equal(format, "*L") || text_equal(format, "L");
@@ -1348,7 +1348,7 @@ static int lua_nano_os_unavailable(lua_State *state)
 
 static int lua_nano_os_exit(lua_State *state)
 {
-    return luaL_error(state, "os.exit cannot terminate a NanoShell app");
+    return luaL_error(state, "os.exit cannot terminate an iPodLua app");
 }
 
 int lua_nano_os_tmpname(lua_State *state)
@@ -1598,9 +1598,9 @@ static bool test_copy_does_not_overwrite(void)
     bool attempted_target = false;
     bool ok = false;
 
-    if (!resolve_path("/.nanoshell-cp-source", source_path, source_display) ||
-        !resolve_path("/.nanoshell-cp-target", target_dir, target_display) ||
-        !resolve_path("/.nanoshell-cp-target/.nanoshell-cp-source",
+    if (!resolve_path("/.ipodlua-cp-source", source_path, source_display) ||
+        !resolve_path("/.ipodlua-cp-target", target_dir, target_display) ||
+        !resolve_path("/.ipodlua-cp-target/.ipodlua-cp-source",
                       target_file, target_file_display) ||
         hb_fs_exists(source_path) || hb_fs_exists(target_dir) ||
         hb_fs_exists(target_file)) return false;
@@ -1640,15 +1640,15 @@ static bool test_shell_script(void)
 {
     static const char script[] =
         "#!/bin/sh\n"
-        "NANOSHELL_SELFTEST_VALUE=ok\n"
-        "if [ \"$NANOSHELL_SELFTEST_VALUE\" = \"ok\" ]; then\n"
-        "printf 'script:%s\\n' \"$NANOSHELL_SELFTEST_VALUE\"\n"
+        "IPODLUA_SELFTEST_VALUE=ok\n"
+        "if [ \"$IPODLUA_SELFTEST_VALUE\" = \"ok\" ]; then\n"
+        "printf 'script:%s\\n' \"$IPODLUA_SELFTEST_VALUE\"\n"
         "else\n"
         "false\n"
         "fi\n";
     char path[PATH_CAP];
     char display[PATH_CAP];
-    bool ok = resolve_path("/.nanoshell-selftest.sh", path, display) &&
+    bool ok = resolve_path("/.ipodlua-selftest.sh", path, display) &&
               !hb_fs_exists(path);
     if (!ok) return false;
 
@@ -1656,12 +1656,12 @@ static bool test_shell_script(void)
     if (ok) {
         token_t command[2] = {
             { TOKEN_WORD, "sh" },
-            { TOKEN_WORD, "/.nanoshell-selftest.sh" }
+            { TOKEN_WORD, "/.ipodlua-selftest.sh" }
         };
         command_script(2, command);
         ok = s_last_status == 0 && text_contains(s_output, "script:ok\n");
     }
-    unset_variable("NANOSHELL_SELFTEST_VALUE");
+    unset_variable("IPODLUA_SELFTEST_VALUE");
     if (hb_fs_exists(path) && !hb_fs_remove(path)) ok = false;
     return ok;
 }
@@ -1702,13 +1702,13 @@ static void command_selftest(void)
     if (test_shell_script()) passed++; else failed++;
     if (test_lua_runtime()) passed++; else failed++;
 
-    ok = test_path("../../outside", "/Data/NanoShell/outside") &&
-         test_path("/Data/NanoShell/docs/../file", "/Data/NanoShell/file");
+    ok = test_path("../../outside", "/Data/iPodLua/outside") &&
+         test_path("/Data/iPodLua/docs/../file", "/Data/iPodLua/file");
     if (ok) passed++; else failed++;
 
     char test_path_name[PATH_CAP];
     char display[PATH_CAP];
-    ok = resolve_path("/.nanoshell-selftest", test_path_name, display) &&
+    ok = resolve_path("/.ipodlua-selftest", test_path_name, display) &&
          !hb_fs_exists(test_path_name);
     if (ok) {
         const char sample[] = "ok\n";
@@ -2025,7 +2025,7 @@ static bool parse_line(const char *line)
                         else if (argc == 2 && token_is_word(&tokens[1], "-m"))
                             output_line("iPod nano 7");
                         else if (argc == 2 && token_is_word(&tokens[1], "-a"))
-                            output_line("NanoOS iPod nano 7 NanoShell");
+                            output_line("NanoOS iPod nano 7 iPodLua");
                         else {
                             output_line("usage: uname [-s|-r|-m|-a]");
                             s_last_status = 1;
@@ -2045,7 +2045,7 @@ static bool parse_line(const char *line)
                         if (argc != 1) output_line("usage: selftest");
                         else command_selftest();
                     } else if (text_equal(cmd, "exit")) {
-                        output_line("Tap Home to close NanoShell.");
+                        output_line("Tap Home to close iPodLua.");
                     } else {
                         output_text("command not found: ");
                         output_line(cmd);

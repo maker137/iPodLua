@@ -1,14 +1,15 @@
-# NanoShell
+# iPodLua
 
-NanoShell is a NanoApps LVGL app that opens and runs Lua files through a
-touch-friendly file picker. It starts in `/Data/NanoShell`, lets users browse
+iPodLua is a NanoApps LVGL app that opens and runs Lua files through a
+touch-friendly file picker. It starts in `/Data/iPodLua`, lets users browse
 folders and Lua files, and displays script output with a Back button.
+Files in the previous app data directory are not migrated automatically.
 
 The app embeds Lua 5.4.8 and exposes its base, coroutine, debug, I/O, math,
 operating-system, package, string, table, and UTF-8 libraries. `io.read()` and
 line-format `io.read` pause a script and show an on-screen keyboard; `io.write()`
 and `print()` append to the result view. File operations and `require` use the
-NanoOS filesystem, rooted at `/Data/NanoShell` for relative paths; dynamic C
+NanoOS filesystem, rooted at `/Data/iPodLua` for relative paths; dynamic C
 modules, `io.popen`, `os.execute`, and `os.exit` are unavailable on this
 platform. Lua source files are read using available device memory rather than
 a fixed 8191-byte buffer, while Lua's allocator remains capped at 256 KiB. The
@@ -18,14 +19,14 @@ Upstream Lua source and its license notice are in `lua/`.
 ## Build and package
 
 NanoApps documents building on macOS or Ubuntu. Copy this directory to
-`apps/nanoshell` in a NanoApps checkout, then run:
+`apps/ipodlua` in a NanoApps checkout, then run:
 
 ```sh
-./start build nanoshell
-./start package nanoshell
+./start build ipodlua
+./start package ipodlua
 ```
 
-The package is `build/packages/nanoshell.zip`; copy its `NanoShell.nanoapp`
+The package is `build/packages/ipodlua.zip`; copy its `iPodLua.nanoapp`
 folder into the iPod's `Apps` folder, then eject. Alternatively, set
 `NANOAPPS_ROOT` to a NanoApps checkout when invoking this app's Makefile.
 
@@ -36,5 +37,5 @@ that include runtime libraries must use archives rebuilt with
 app and link against those archives:
 
 ```sh
-WORD_RELOC_RUNTIME_DIR=/path/to/runtime ./start package nanoshell
+WORD_RELOC_RUNTIME_DIR=/path/to/runtime ./start package ipodlua
 ```

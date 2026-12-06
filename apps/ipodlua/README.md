@@ -9,10 +9,19 @@ The app embeds Lua 5.4.8 and exposes its base, coroutine, debug, I/O, math,
 operating-system, package, string, table, and UTF-8 libraries. `io.read()` and
 line-format `io.read` pause a script and show an on-screen keyboard; `io.write()`
 and `print()` append to the result view. File operations and `require` use the
-NanoOS filesystem, rooted at `/Data/iPodLua` for relative paths; dynamic C
-modules, `io.popen`, `os.execute`, and `os.exit` are unavailable on this
-platform. Lua source files are read using available device memory rather than
-a fixed 8191-byte buffer, while Lua's allocator remains capped at 256 KiB. The
+NanoOS filesystem, rooted at `/Data/iPodLua` for relative paths. `io.popen`
+captures read-only output for `pwd`, `uname`, and `uptime` without starting
+external processes; other commands and write mode are rejected. For example:
+
+```lua
+local pipe = assert(io.popen("uname -a"))
+print(pipe:read("*a"))
+pipe:close()
+```
+
+Dynamic C modules, `os.execute`, and `os.exit` are unavailable on this
+platform. Lua source files are read using available device memory rather than a
+fixed 8191-byte buffer, while Lua's allocator remains capped at 256 KiB. The
 built-in file viewer/editor retains its smaller 8191-byte editing limit.
 Upstream Lua source and its license notice are in `lua/`.
 

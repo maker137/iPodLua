@@ -4,6 +4,7 @@
 #include "lua.h"
 #include "lauxlib.h"
 #include "lualib.h"
+#include <stdio.h>
 
 #define SHELL_ROOT       "/Data/iPodLua"
 #define PATH_CAP         256
@@ -19,6 +20,7 @@
 #define MAX_VARIABLES    12
 #define VARIABLE_NAME_CAP 16
 #define VARIABLE_VALUE_CAP 128
+#define LUA_TEMP_FILE_CAP 8
 #define MAX_SCRIPT_DEPTH 3
 #define MAX_SCRIPT_ARGS  8
 #define MAX_SCRIPT_IF_DEPTH 4
@@ -119,7 +121,8 @@ static bool s_lua_waiting_input;
 static bool s_lua_input_keep_newline;
 static bool s_lua_test_mode;
 static uint32_t s_lua_tmp_counter;
-static char s_lua_temporary_files[8][PATH_CAP];
+static char s_lua_temporary_files[LUA_TEMP_FILE_CAP][PATH_CAP];
+static FILE *s_lua_popen_streams[LUA_TEMP_FILE_CAP];
 static int s_lua_temporary_file_count;
 static int s_lua_entry_count;
 
@@ -1383,8 +1386,7 @@ static int lua_nano_io_tmpfile(lua_State *state)
         return luaL_error(state, "io.tmpfile takes no arguments");
     lua_nano_os_tmpname(state);
     int path_index = lua_absindex(state, -1);
-    if (s_lua_temporary_file_count >=
-        (int)(sizeof s_lua_temporary_files / sizeof s_lua_temporary_files[0]))
+    if (s_lua_temporary_file_count >= LUA_TEMP_FILE_CAP)
         return luaL_error(state, "too many open temporary files");
 
     lua_getglobal(state, "io");
@@ -1398,13 +1400,96 @@ static int lua_nano_io_tmpfile(lua_State *state)
 
     text_copy(s_lua_temporary_files[s_lua_temporary_file_count],
               lua_tostring(state, path_index), PATH_CAP);
+    s_lua_popen_streams[s_lua_temporary_file_count] = NULL;
     s_lua_temporary_file_count++;
     return 1;
+}
+
+FILE *lua_nano_popen(lua_State *state, const char *command, const char *mode)
+{
+    char output[PATH_CAP + 16];
+    char path[PATH_CAP];
+    int original_top = lua_gettop(state);
+    if (!text_equal(mode, "r")) {
+        luaL_error(state, "io.popen supports read mode only");
+        return NULL;
+    }
+    if (!capture_command(command, output, sizeof output)) {
+        luaL_error(state, "io.popen supports only pwd, uname, and uptime");
+        return NULL;
+    }
+    uint32_t output_length = text_length(output);
+    if (output_length + 1 >= sizeof output) {
+        luaL_error(state, "io.popen output is too large");
+        return NULL;
+    }
+    output[output_length++] = '\n';
+    output[output_length] = 0;
+    if (s_lua_temporary_file_count >= LUA_TEMP_FILE_CAP) {
+        luaL_error(state, "too many open temporary files");
+        return NULL;
+    }
+
+    lua_nano_os_tmpname(state);
+    const char *temporary_path = lua_tostring(state, -1);
+    if (!temporary_path || text_length(temporary_path) >= sizeof path) {
+        lua_settop(state, original_top);
+        luaL_error(state, "temporary path is too long");
+        return NULL;
+    }
+    text_copy(path, temporary_path, sizeof path);
+    lua_settop(state, original_top);
+
+    if (!hb_fs_write(path, output, output_length)) {
+        hb_fs_remove(path);
+        luaL_error(state, "unable to write io.popen output");
+        return NULL;
+    }
+    FILE *stream = fopen(path, "r");
+    if (!stream) {
+        hb_fs_remove(path);
+        luaL_error(state, "unable to open io.popen output");
+        return NULL;
+    }
+    text_copy(s_lua_temporary_files[s_lua_temporary_file_count], path,
+              PATH_CAP);
+    s_lua_popen_streams[s_lua_temporary_file_count] = stream;
+    s_lua_temporary_file_count++;
+    return stream;
+}
+
+int lua_nano_pclose(lua_State *state, FILE *stream)
+{
+    (void)state;
+    if (!stream) return -1;
+    for (int i = 0; i < s_lua_temporary_file_count; i++) {
+        if (s_lua_popen_streams[i] == stream) {
+            s_lua_popen_streams[i] = NULL;
+            if (fclose(stream) != 0 ||
+                !hb_fs_remove(s_lua_temporary_files[i]))
+                return -1;
+            for (int j = i; j + 1 < s_lua_temporary_file_count; j++) {
+                text_copy(s_lua_temporary_files[j],
+                          s_lua_temporary_files[j + 1], PATH_CAP);
+                s_lua_popen_streams[j] = s_lua_popen_streams[j + 1];
+            }
+            s_lua_temporary_file_count--;
+            s_lua_popen_streams[s_lua_temporary_file_count] = NULL;
+            s_lua_temporary_files[s_lua_temporary_file_count][0] = 0;
+            return 0;
+        }
+    }
+    fclose(stream);
+    return -1;
 }
 
 static void lua_cleanup_temp_files(void)
 {
     for (int i = 0; i < s_lua_temporary_file_count; i++) {
+        if (s_lua_popen_streams[i]) {
+            fclose(s_lua_popen_streams[i]);
+            s_lua_popen_streams[i] = NULL;
+        }
         if (!hb_fs_remove(s_lua_temporary_files[i]))
             output_line("Failed to remove a Lua temporary file");
     }
@@ -1428,12 +1513,25 @@ static bool test_lua_runtime(void)
         "assert(temporary:seek('set', 0) == 0); "
         "assert(temporary:read('*a') == 'temporary'); "
         "assert(temporary:close()); "
+        "local pipe = assert(io.popen('uname -s')); "
+        "local pipe_output = pipe:read('*a'); "
+        "local pipe_closed = pipe:close(); "
+        "for i = 1, 9 do "
+        "local repeated_pipe = assert(io.popen('uname -s')); "
+        "assert(repeated_pipe:read('*l') == 'NanoOS'); "
+        "assert(repeated_pipe:close()); "
+        "end; "
+        "assert(not pcall(io.popen, 'sh')); "
+        "assert(not pcall(io.popen, 'uname -s; uptime')); "
+        "assert(not pcall(io.popen, 'pwd', 'w')); "
         "package.preload.nano_shell_test = function() return 7 end; "
         "return add(values[1], values[2]) == 42 and "
         "contents == 'NanoOS' and "
+        "pipe_output == 'NanoOS\\n' and pipe_closed and "
         "require('nano_shell_test') == 7 and "
         "_VERSION == 'Lua 5.4' and type(io) == 'table' and "
-        "type(os) == 'table' and type(package) == 'table' and "
+        "type(io.popen) == 'function' and type(os) == 'table' and "
+        "type(package) == 'table' and "
         "type(debug) == 'table' and type(require) == 'function' and "
         "type(loadfile) == 'function' and type(dofile) == 'function'";
     lua_State *state = lua_newstate(lua_heap_allocator, NULL);

@@ -47,10 +47,18 @@ static int l_checkmode (const char *mode) {
 
 /*
 ** {======================================================
-** l_popen spawns a new process connected to the current
-** one through the file streams.
+** l_popen connects command output to a file stream. Some platforms
+** implement this with a process; NanoOS uses a restricted built-in runner.
 ** =======================================================
 */
+
+#if defined(LUA_USE_NANOOS)
+extern FILE *lua_nano_popen(lua_State *L, const char *command,
+                            const char *mode);
+extern int lua_nano_pclose(lua_State *L, FILE *stream);
+#define l_popen(L,c,m) lua_nano_popen((L), (c), (m))
+#define l_pclose(L,file) lua_nano_pclose((L), (file))
+#endif
 
 #if !defined(l_popen)		/* { */
 
